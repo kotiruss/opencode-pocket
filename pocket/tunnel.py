@@ -77,7 +77,11 @@ def ensure_cloudflared(out=print) -> Path:
 
 
 def run_tunnel(port: int = config.DEFAULT_PORT, host: str = config.DEFAULT_HOST, out=print) -> int:
-    """Run cloudflared quick tunnel, remembering the public URL for `pair`."""
+    """Run cloudflared quick tunnel (or the configured permanent ngrok tunnel)."""
+    from . import ngrok
+
+    if ngrok.is_configured():
+        return ngrok.run_tunnel(port=port, host=host, out=out)
     try:
         exe = ensure_cloudflared(out=out)
     except Exception as exc:  # network errors, etc.

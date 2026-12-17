@@ -16,7 +16,7 @@ import shutil
 import sys
 import time
 
-from . import __version__, autostart, config, plugin as pocket_plugin
+from . import __version__, autostart, config, ngrok, plugin as pocket_plugin
 from .auth import Auth
 from .service import (
     copy_to_clipboard,
@@ -51,6 +51,7 @@ MENU_ITEMS = [
     "Одноразовая ссылка для браузера (pair)",
     "Устройства и отзыв доступа",
     "Плагин OpenCode (автозапуск)",
+    "Постоянный адрес (ngrok)",
     "Обновить статус",
     "Выход",
 ]
@@ -217,6 +218,23 @@ def _read_secret(prompt: str) -> str:
     return value
 
 
+def _ask_line(prompt: str, default: str = "") -> str | None:
+    suffix = f" [{default}]" if default else ""
+    print(paint(f"  {prompt}{suffix}: ", "cyan"), end="", flush=True)
+    try:
+        if sys.stdin.isatty():
+            value = input().strip()
+        else:
+            line = sys.stdin.readline()
+            if line == "":
+                raise EOFError
+            value = line.rstrip("\r\n").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+    return value or default
+
+
 def _pause() -> None:
     try:
         input(paint("  Enter — продолжить…", "dim"))
@@ -318,21 +336,25 @@ def render_dashboard(host: str, port: int, notice: str = "") -> None:
     else:
         lines.append(row("Сервер", paint("○ остановлен", "dim")))
 
+    ng_cfg = ngrok.load_config()
+    mode = "ngrok, постоянный" if ng_cfg else ""
     outside_url = ""
     if tunnel_alive and url:
         if code:
-            lines.append(row("Туннель", paint("● работает", "green") + paint(f"  HTTP {code}", "dim")))
+            label = "● работает" + (f" ({mode})" if mode else "")
+            lines.append(row("Туннель", paint(label, "green") + paint(f"  HTTP {code}", "dim")))
         else:
-            lines.append(row("Туннель", paint("● запущен, но пока не отвечает", "yellow")))
+            label = "● запущен, но пока не отвечает" + (f" ({mode})" if mode else "")
+            lines.append(row("Туннель", paint(label, "yellow")))
         if _visible_len("Адрес       " + url) <= width() - 4:
             lines.append(row("Адрес", paint(url, "cyan")))
         else:
             lines.append(row("Адрес", paint("см. строку ниже", "cyan")))
             outside_url = url
     elif tunnel_alive:
-        lines.append(row("Туннель", paint("● запускается…", "yellow")))
+        lines.append(row("Туннель", paint("● запускается…" + (f" ({mode})" if mode else ""), "yellow")))
     else:
-        lines.append(row("Туннель", paint("○ остановлен", "dim")))
+        lines.append(row("Туннель", paint("○ остановлен" + (f" ({mode})" if mode else ""), "dim")))
 
     if devices:
         lines.append(row("Устройства", paint(f"● {devices} подключено", "green")))
@@ -649,6 +671,230 @@ def _action_plugin(host: str, port: int) -> None:
     _pause()
 
 
+def _switch_tunnel(host: str, port: int) -> tuple[bool, str]:
+    """Перезапустить сервер и туннель (после смены постоянного адреса)."""
+    stop_services()
+    if not Auth(Store()).has_password:
+        return False, ""
+    ok, url, _was = ensure_started(host, port, log=lambda line: print(paint("  " + line, "dim")))
+    return ok, url
+
+
+def _wait_public_url(url: str, attempts: int = 4) -> int:
+    code = 0
+    for _ in range(attempts):
+        code = http_status(url + "/", timeout=4.0)
+        if code in (200, 302, 303, 401):
+            return code
+        time.sleep(1)
+    return code
+
+
+def _ngrok_wizard(host: str, port: int, existing: dict | None = None) -> dict | None:
+    clear()
+    _header()
+    print(paint("  Постоянный адрес через ngrok — один раз, бесплатно, без SSH.", "bold"))
+    print(paint("  1) Войдите или зарегистрируйтесь на https://dashboard.ngrok.com", "dim"))
+    print(paint("  2) Скопируйте «Your Authtoken» (на главной странице).", "dim"))
+    print(paint("  3) В разделе Domains скопируйте домен вида xxxx.ngrok-free.app", "dim"))
+    print(paint("     (если домена ещё нет — создайте бесплатный в Domains).", "dim"))
+    print(paint("  Токен сохраняется только локально у вас на ПК.", "dim"))
+    print()
+
+    token = ""
+    if existing and existing.get("authtoken"):
+        answer = _ask_line("Оставить сохранённый authtoken? (y/n)", "y")
+        if answer is None:
+            print(paint("  Отменено.", "yellow"))
+            return None
+        if answer.strip().lower() in ("", "y", "yes", "д", "да"):
+            token = existing["authtoken"]
+    if not token:
+        try:
+            token = _read_secret("Authtoken ngrok").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            print(paint("  Отменено.", "yellow"))
+            return None
+        if not token:
+            print(paint("  Отменено: токен пустой.", "yellow"))
+            return None
+    if len(token) < 8 or any(c.isspace() for c in token):
+        print()
+        print(box([paint("Authtoken выглядит некорректно (пробелы или слишком короткий).", "red")],
+                  title="ошибка"))
+        return None
+
+    default_domain = existing["domain"] if existing else ""
+    domain = ""
+    for _attempt in range(3):
+        raw = _ask_line("Домен ngrok (например xxxx.ngrok-free.app)", default_domain)
+        if raw is None:
+            print(paint("  Отменено.", "yellow"))
+            return None
+        domain = ngrok.normalize_domain(raw)
+        if domain:
+            break
+        print(paint("  Некорректный домен. Пример: xxxx.ngrok-free.app", "yellow"))
+        default_domain = ""
+    if not domain:
+        print(paint("  Отменено: домен не задан.", "yellow"))
+        return None
+
+    print()
+    print(paint("  Проверяю/скачиваю ngrok…", "cyan"))
+    try:
+        ngrok.ensure_ngrok(out=lambda line: print(paint("  " + line, "dim")))
+    except Exception as exc:
+        print()
+        print(box([paint("Не удалось скачать ngrok.", "red"), str(exc)[:300]], title="ошибка"))
+        return None
+    try:
+        saved = ngrok.save_config({"authtoken": token, "domain": domain})
+    except (OSError, ValueError) as exc:
+        print()
+        print(box([paint("Не удалось сохранить настройки ngrok.", "red"), str(exc)[:300]], title="ошибка"))
+        return None
+    return saved
+
+
+def _action_ngrok(host: str, port: int) -> None:
+    clear()
+    _header()
+    cfg = ngrok.load_config()
+    exe_exists = ngrok.ngrok_path().exists() or bool(shutil.which("ngrok"))
+    running = pid_alive(read_pid("tunnel.pid"))
+
+    def row(label: str, value: str) -> str:
+        return paint(label.ljust(12), "dim") + value
+
+    if cfg:
+        lines = [
+            row("Режим", paint("● постоянный адрес (ngrok)", "green")),
+            row("Адрес", paint(cfg["public_url"], "cyan")),
+            row("Токен", paint("сохранён локально (скрыт)", "dim")),
+            row("ngrok", paint("● установлен", "green") if exe_exists
+                else paint("скачается при настройке/запуске", "yellow")),
+            row("Туннель", paint("● работает", "green") if running
+                else paint("○ остановлен", "dim")),
+        ]
+    else:
+        lines = [
+            row("Режим", paint("○ не настроен", "yellow")),
+            row("Сейчас", "Cloudflare Quick Tunnel (адрес меняется после перезапуска)"),
+            row("ngrok", paint("● установлен", "green") if exe_exists
+                else paint("скачается при настройке", "dim")),
+        ]
+    print(box(lines, title="постоянный адрес (ngrok)"))
+    print(paint("  ngrok — бесплатный туннель с одним постоянным HTTPS-адресом.", "dim"))
+    print(paint("  После настройки адрес не меняется при перезапуске ПК/OpenCode;", "dim"))
+    print(paint("  плагин и APK работают с ним без изменений.", "dim"))
+    print()
+
+    choices: list[str]
+    if cfg:
+        choices = [
+            "Проверить постоянный адрес",
+            "Изменить токен/домен",
+            "Отключить ngrok (вернуть Quick Tunnel)",
+            "Назад",
+        ]
+    else:
+        choices = ["Настроить ngrok", "Назад"]
+    choice = menu("действия", choices)
+    if choice is None:
+        return
+    action = choices[choice]
+    if action == "Назад":
+        return
+
+    if action in ("Настроить ngrok", "Изменить токен/домен"):
+        saved = _ngrok_wizard(host, port, existing=cfg)
+        if not saved:
+            _pause()
+            return
+        print()
+        print(paint("  Настройки сохранены. Перезапускаю туннель на постоянный адрес…", "cyan"))
+        ok, url = _switch_tunnel(host, port)
+        if not ok or not url:
+            print()
+            print(box([
+                paint("Настройки ngrok сохранены, но туннель не запущен.", "yellow"),
+                "Пароль Pocket ещё не задан или сервер не стартовал: выберите «Запустить всё» в меню.",
+            ], title="ngrok"))
+            _pause()
+            return
+        code = _wait_public_url(url)
+        copied = copy_to_clipboard(url)
+        if code in (200, 302, 303, 401):
+            print()
+            print(box([
+                paint("Постоянный адрес работает.", "green"),
+                paint("Адрес сервера для приложения:", "dim"),
+                paint(url, "cyan"),
+                "",
+                paint("Скопирован в буфер обмена." if copied else "Скопируйте адрес вручную.", "dim"),
+                paint("Дальше адрес не меняется; плагин и APK используют его.", "dim"),
+            ], title="готово"))
+        else:
+            log_tail = tail(config.logs_dir() / "tunnel.log", 6)
+            extra = [paint(url, "cyan"), "",
+                     paint("Туннель запущен, но адрес пока не ответил. Проверьте authtoken/домен", "yellow"),
+                     paint("и что бесплатный домен создан в dashboard.ngrok.com → Domains.", "yellow")]
+            if log_tail:
+                extra += ["", paint("Последние строки tunnel.log:", "dim"), log_tail]
+            print()
+            print(box(extra, title="ngrok: проверьте настройки"))
+        _pause()
+        return
+
+    if action == "Проверить постоянный адрес":
+        url = cfg["public_url"]
+        print(paint(f"  Проверяю {url} …", "cyan"))
+        code = _wait_public_url(url, attempts=2)
+        if code in (200, 302, 303, 401):
+            print()
+            print(box([paint(f"Адрес отвечает (HTTP {code}).", "green"), paint(url, "cyan")],
+                      title="проверка"))
+        else:
+            log_tail = tail(config.logs_dir() / "tunnel.log", 6)
+            extra = [paint("Адрес пока не отвечает.", "yellow"), paint(url, "cyan")]
+            if not pid_alive(read_pid("tunnel.pid")):
+                extra.append("Туннель не запущен — выберите «Запустить всё» (пункт 1).")
+            if log_tail:
+                extra += ["", paint("Последние строки tunnel.log:", "dim"), log_tail]
+            print()
+            print(box(extra, title="проверка"))
+        _pause()
+        return
+
+    if action == "Отключить ngrok (вернуть Quick Tunnel)":
+        print(paint("  Отключить ngrok и вернуться на Cloudflare Quick Tunnel? [y/N]: ", "cyan"),
+              end="", flush=True)
+        try:
+            answer = sys.stdin.readline().strip().lower() if not sys.stdin.isatty() else input().strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if answer not in ("y", "yes", "д", "да"):
+            print(paint("  Отменено.", "yellow"))
+            _pause()
+            return
+        ngrok.clear_config()
+        print()
+        print(paint("  ngrok отключён. Перезапускаю обычный туннель…", "cyan"))
+        ok, url = _switch_tunnel(host, port)
+        lines = [paint("ngrok отключён.", "green"),
+                 "Снова используется Cloudflare Quick Tunnel (адрес сменится после перезапуска)."]
+        if ok and url:
+            lines.append(paint(url, "cyan"))
+            copy_to_clipboard(url)
+        print()
+        print(box(lines, title="ngrok"))
+        _pause()
+        return
+
+
 # ------------------------------------------------------------------------ main
 def run_tui(host: str, port: int, *, auto_start: bool = True, no_color: bool = False) -> int:
     configure_stdio()
@@ -679,7 +925,7 @@ def run_tui(host: str, port: int, *, auto_start: bool = True, no_color: bool = F
     while True:
         render_dashboard(host, port, notice)
         notice = ""
-        choice = menu("меню", MENU_ITEMS, footer="Enter — выход · 1–9 — выбрать пункт")
+        choice = menu("меню", MENU_ITEMS, footer="Enter — выход · 1–10 — выбрать пункт")
         if choice is None or choice == len(MENU_ITEMS) - 1:
             print(paint("  Закрыто. Сервер и туннель продолжат работать в фоне.", "dim"))
             return 0
@@ -699,4 +945,6 @@ def run_tui(host: str, port: int, *, auto_start: bool = True, no_color: bool = F
         elif choice == 6:
             _action_plugin(host, port)
         elif choice == 7:
+            _action_ngrok(host, port)
+        elif choice == 8:
             continue  # dashboard refresh

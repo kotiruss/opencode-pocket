@@ -11,7 +11,7 @@ import urllib.parse
 from pathlib import Path
 from unittest import mock
 
-from pocket import autostart, plugin, render, tui
+from pocket import autostart, ngrok, plugin, render, tunnel, tui
 from pocket.auth import Auth, hash_password, verify_password, generate_password, parse_cookie
 from pocket.oc import OCError, OpenCodeClient
 from pocket.store import Store
@@ -705,8 +705,62 @@ class TuiTests(unittest.TestCase):
 
     def test_menu_has_plugin_item_and_exit_last(self):
         self.assertIn("Плагин OpenCode (автозапуск)", tui.MENU_ITEMS)
+        self.assertIn("Постоянный адрес (ngrok)", tui.MENU_ITEMS)
         self.assertEqual(tui.MENU_ITEMS[-1], "Выход")
-        self.assertEqual(len(tui.MENU_ITEMS), 9)
+        self.assertEqual(len(tui.MENU_ITEMS), 10)
+
+
+class NgrokTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self.tmp.name) / "state"
+        self.env = mock.patch.dict(os.environ, {"POCKET_STATE_DIR": str(self.state)})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def test_domain_normalization(self):
+        self.assertEqual(ngrok.normalize_domain("https://AbC.ngrok-free.app/"), "abc.ngrok-free.app")
+        self.assertEqual(ngrok.normalize_domain("xxxx.ngrok-free.app"), "xxxx.ngrok-free.app")
+        self.assertEqual(ngrok.normalize_domain("http://foo.ngrok.app"), "foo.ngrok.app")
+        self.assertEqual(ngrok.normalize_domain("localhost"), "")
+        self.assertEqual(ngrok.normalize_domain("bad host.ngrok.app"), "")
+        self.assertEqual(ngrok.normalize_domain(""), "")
+
+    def test_config_roundtrip_and_private_files(self):
+        self.assertFalse(ngrok.is_configured())
+        cfg = ngrok.save_config({"authtoken": "tok_1234567890", "domain": "https://xxxx.ngrok-free.app/"})
+        self.assertEqual(cfg["domain"], "xxxx.ngrok-free.app")
+        self.assertEqual(cfg["public_url"], "https://xxxx.ngrok-free.app")
+        loaded = ngrok.load_config()
+        self.assertEqual(loaded, cfg)
+        self.assertTrue((self.state / "ngrok.json").exists())
+        agent = (self.state / "ngrok.yml").read_text(encoding="utf-8")
+        self.assertIn('version: "3"', agent)
+        self.assertIn("authtoken", agent)
+        cmd = ngrok.ngrok_command(Path("ngrok.exe"), cfg, port=8765)
+        self.assertIn("--url", cmd)
+        self.assertIn("https://xxxx.ngrok-free.app", cmd)
+        self.assertNotIn(cfg["authtoken"], cmd)  # токен не светится в аргументах процесса
+        ngrok.clear_config()
+        self.assertFalse(ngrok.is_configured())
+        self.assertFalse((self.state / "ngrok.json").exists())
+        self.assertFalse((self.state / "ngrok.yml").exists())
+
+    def test_invalid_config_rejected(self):
+        with self.assertRaises(ValueError):
+            ngrok.save_config({"authtoken": "", "domain": "xxxx.ngrok-free.app"})
+        with self.assertRaises(ValueError):
+            ngrok.save_config({"authtoken": "tok_1234567890", "domain": "localhost"})
+
+    def test_tunnel_dispatches_to_ngrok_when_configured(self):
+        with mock.patch.object(ngrok, "is_configured", return_value=True), \
+                mock.patch.object(ngrok, "run_tunnel", return_value=0) as run:
+            self.assertEqual(tunnel.run_tunnel(port=8765), 0)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs["port"], 8765)
 
 
 class PluginTests(unittest.TestCase):
