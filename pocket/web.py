@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sys
 import time
@@ -20,6 +21,95 @@ MAX_BODY = 100_000
 PROMPT_MAX = 20_000
 MSG_LIMIT = 12
 SESSIONS_LIMIT = 30
+
+_FORM_FIELD_KEYS = (
+    "title", "description", "required", "hidden", "when", "format", "minLength", "maxLength",
+    "pattern", "placeholder", "default", "options", "custom", "minimum", "maximum",
+    "minItems", "maxItems", "url",
+)
+
+
+def _clean_form_value(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("Недопустимое число в ответе")
+        return value
+    if isinstance(value, str):
+        if len(value) > PROMPT_MAX:
+            raise ValueError("Слишком длинный текст ответа")
+        return value
+    if isinstance(value, list):
+        if len(value) > 200:
+            raise ValueError("Слишком много значений в ответе")
+        result = []
+        for item in value:
+            if not isinstance(item, str) or len(item) > 2000:
+                raise ValueError("Недопустимое значение в списке ответа")
+            result.append(item)
+        return result
+    raise ValueError("Недопустимый тип значения ответа")
+
+
+def _clean_form_answer(answer) -> dict:
+    if not isinstance(answer, dict) or len(answer) > 100:
+        raise ValueError("Некорректный ответ на форму")
+    clean: dict = {}
+    for key, value in answer.items():
+        if not isinstance(key, str) or not (1 <= len(key) <= 128):
+            raise ValueError("Некорректное поле ответа")
+        clean[key] = _clean_form_value(value)
+    return clean
+
+
+def _sanitize_form_fields(fields) -> list[dict]:
+    result = []
+    for field in fields if isinstance(fields, list) else []:
+        if not isinstance(field, dict):
+            continue
+        key = field.get("key")
+        ftype = field.get("type")
+        if not isinstance(key, str) or not key or not isinstance(ftype, str) or not ftype:
+            continue
+        item = {"key": key, "type": ftype}
+        for name in _FORM_FIELD_KEYS:
+            if name in field:
+                item[name] = field[name]
+        options = item.get("options")
+        if isinstance(options, list):
+            cleaned_options = []
+            for option in options:
+                if not isinstance(option, dict):
+                    continue
+                value = option.get("value")
+                label = option.get("label")
+                if not isinstance(value, str) or not isinstance(label, str):
+                    continue
+                opt = {"value": value, "label": label}
+                if isinstance(option.get("description"), str):
+                    opt["description"] = option["description"]
+                cleaned_options.append(opt)
+            item["options"] = cleaned_options
+        result.append(item)
+    return result
+
+
+def _mobile_forms(forms) -> list[dict]:
+    result = []
+    for form in forms or []:
+        if not isinstance(form, dict):
+            continue
+        fid = form.get("id")
+        if not isinstance(fid, str) or not (1 <= len(fid) <= 200):
+            continue
+        fields = _sanitize_form_fields(form.get("fields"))
+        result.append({
+            "id": fid,
+            "title": str(form.get("title") or "Вопрос агента"),
+            "fields": fields,
+        })
+    return result
 
 
 def _collect_directories(oc: OpenCodeClient) -> list[str]:
@@ -506,6 +596,7 @@ class PocketHandler(BaseHTTPRequestHandler):
                     _cls, label = render._status_label(s, active)
                     updated = (s.get("time") or {}).get("updated") or 0
                     directory = (s.get("location") or {}).get("directory") or ""
+                    usage = render.session_usage(s)
                     sessions.append({
                         "id": sid,
                         "title": s.get("title") or "(без названия)",
@@ -516,6 +607,11 @@ class PocketHandler(BaseHTTPRequestHandler):
                         "active": sid in active,
                         "outcome": s.get("outcome") or "",
                         "status": label,
+                        "cost": usage["cost"],
+                        "cost_text": usage["cost_text"],
+                        "tokens": usage["tokens"],
+                        "tokens_text": usage["tokens_text"],
+                        "usage_short": usage["usage_short"],
                     })
                 self._json(200, {"sessions": sessions, "active": len(active)})
                 return
@@ -541,7 +637,10 @@ class PocketHandler(BaseHTTPRequestHandler):
                 self._json(200, {"ok": True, "id": new_id})
                 return
 
-            m = re.match(r"^/api/m/session/([^/]+)(?:/(send|interrupt|permission))?$", path)
+            m = re.match(
+                r"^/api/m/session/([^/]+)(?:/(send|interrupt|permission|command|commands|form/reply|form/cancel))?$",
+                path,
+            )
             if m:
                 sid = m.group(1)
                 action = m.group(2)
@@ -550,21 +649,42 @@ class PocketHandler(BaseHTTPRequestHandler):
                     return
                 if action is None and method == "GET":
                     full = param("full") == "1"
+                    forms_raw = []
                     snapshot = getattr(oc, "session_snapshot", None)
+                    need_forms = True
                     if callable(snapshot):
-                        sess, messages, active_ids, perms_raw = snapshot(sid, limit=MSG_LIMIT)
+                        snap = snapshot(sid, limit=MSG_LIMIT)
+                        if len(snap) >= 5:
+                            sess, messages, active_ids, perms_raw, forms_raw = snap[:5]
+                            need_forms = False
+                        else:
+                            sess, messages, active_ids, perms_raw = snap[:4]
                         active = sid in active_ids
                     else:
                         sess = oc.get_session(sid)
                         messages = oc.get_messages(sid, limit=MSG_LIMIT)
                         active = sid in oc.active_ids()
                         perms_raw = oc.list_permissions(sid)
+                    if need_forms:
+                        list_forms = getattr(oc, "list_forms", None)
+                        if callable(list_forms):
+                            try:
+                                forms_raw = list_forms(sid)
+                            except OCError as exc:
+                                # Older OpenCode builds may not know about forms yet.
+                                if exc.status == 404:
+                                    forms_raw = []
+                                else:
+                                    raise
+                        else:
+                            forms_raw = []
                     _cls, label = render._status_label(sess, {sid} if active else set())
                     directory = (sess.get("location") or {}).get("directory") or ""
                     updated = (sess.get("time") or {}).get("updated") or 0
                     model = ""
                     if isinstance(sess.get("model"), dict):
                         model = sess["model"].get("id") or ""
+                    usage = render.session_usage(sess)
                     permissions = []
                     for p in perms_raw:
                         if not isinstance(p, dict):
@@ -589,11 +709,23 @@ class PocketHandler(BaseHTTPRequestHandler):
                             "active": active,
                             "model": model,
                             "agent": sess.get("agent") or "",
+                            "cost": usage["cost"],
+                            "cost_text": usage["cost_text"],
+                            "tokens": usage["tokens"],
+                            "tokens_text": usage["tokens_text"],
+                            "usage_short": usage["usage_short"],
                         },
                         "permissions": permissions,
+                        "forms": _mobile_forms(forms_raw),
                         "items": render.mobile_items(messages, full=full),
                         "full": full,
                     })
+                    return
+                if action == "commands" and method == "GET":
+                    sess = oc.get_session(sid)
+                    directory = (sess.get("location") or {}).get("directory") or ""
+                    commands = oc.list_commands(directory) if directory else []
+                    self._json(200, {"commands": commands})
                     return
                 if method == "POST":
                     data = self._read_json()
@@ -621,6 +753,43 @@ class PocketHandler(BaseHTTPRequestHandler):
                             self._json(400, {"error": "Некорректный запрос разрешения"})
                             return
                         oc.reply_permission(sid, req_id, decision)
+                        self._json(200, {"ok": True})
+                        return
+                    if action == "command":
+                        name = str(data.get("name") or "").strip()
+                        text = str(data.get("text") or "")
+                        if not name or len(name) > 128 or "\n" in name or "\r" in name:
+                            self._json(400, {"error": "Некорректное имя команды"})
+                            return
+                        if len(text) > PROMPT_MAX:
+                            self._json(400, {"error": f"Слишком длинные аргументы команды (максимум {PROMPT_MAX} символов)"})
+                            return
+                        oc.run_command(sid, name, text)
+                        self._json(200, {"ok": True})
+                        return
+                    if action == "form/reply":
+                        form_id = data.get("form_id")
+                        if not isinstance(form_id, str) or not (1 <= len(form_id) <= 200):
+                            self._json(400, {"error": "Некорректный идентификатор формы"})
+                            return
+                        try:
+                            answer = _clean_form_answer(data.get("answer"))
+                        except ValueError as exc:
+                            self._json(400, {"error": str(exc)})
+                            return
+                        oc.reply_form(sid, form_id, answer)
+                        self._json(200, {"ok": True})
+                        return
+                    if action == "form/cancel":
+                        form_id = data.get("form_id")
+                        if not isinstance(form_id, str) or not (1 <= len(form_id) <= 200):
+                            self._json(400, {"error": "Некорректный идентификатор формы"})
+                            return
+                        message = data.get("message") or ""
+                        if not isinstance(message, str) or len(message) > 500:
+                            self._json(400, {"error": "Некорректное сообщение отмены"})
+                            return
+                        oc.cancel_form(sid, form_id, message)
                         self._json(200, {"ok": True})
                         return
 

@@ -142,20 +142,33 @@ class OpenCodeClient:
         data.reverse()  # newest-first from API -> chronological for display
         return data
 
-    def session_snapshot(self, sid: str, limit: int = 12) -> tuple[dict, list[dict], set[str], list[dict]]:
+    def session_snapshot(self, sid: str, limit: int = 12) -> tuple[dict, list[dict], set[str], list[dict], list[dict]]:
         """Fetch everything the APK session screen needs in parallel.
 
-        Four sequential HTTP calls could add up to four timeouts when the
+        Several sequential HTTP calls could add up to several timeouts when the
         OpenCode service is busy; running them concurrently bounds the wait by
         one request timeout and avoids false "server did not answer" errors.
         """
         self._get_password()  # discover once before spawning worker threads
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=5) as pool:
             f_session = pool.submit(self.get_session, sid)
             f_messages = pool.submit(self.get_messages, sid, limit)
             f_active = pool.submit(self.active_ids)
             f_permissions = pool.submit(self.list_permissions, sid)
-            return f_session.result(), f_messages.result(), f_active.result(), f_permissions.result()
+            f_forms = pool.submit(self.list_forms, sid)
+            sess = f_session.result()
+            messages = f_messages.result()
+            active = f_active.result()
+            permissions = f_permissions.result()
+            try:
+                forms = f_forms.result()
+            except OCError as exc:
+                # Older OpenCode builds may not know about forms yet.
+                if exc.status == 404:
+                    forms = []
+                else:
+                    raise
+            return sess, messages, active, permissions, forms
 
     def create_session(self, directory: str, title: str | None = None) -> dict:
         body: dict = {"location": {"directory": directory}}
@@ -178,6 +191,49 @@ class OpenCodeClient:
             "/api/session/" + urllib.parse.quote(sid, safe="") + "/interrupt",
             query={"resume": "false"},
         ) or {}
+
+    def list_commands(self, directory: str) -> list[dict]:
+        """Registered slash commands for a project directory."""
+        resp = self._request("GET", "/api/command", query={"location[directory]": directory})
+        result = []
+        for item in (resp or {}).get("data") or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            result.append({"name": name, "description": str(item.get("description") or "")})
+        return result
+
+    def run_command(self, sid: str, name: str, text: str = "") -> None:
+        self._request(
+            "POST",
+            "/api/session/" + urllib.parse.quote(sid, safe="") + "/command",
+            body={"name": name, "text": text},
+        )
+
+    def list_forms(self, sid: str) -> list[dict]:
+        resp = self._request(
+            "GET",
+            "/api/session/" + urllib.parse.quote(sid, safe="") + "/form",
+        )
+        return [item for item in ((resp or {}).get("data") or []) if isinstance(item, dict)]
+
+    def reply_form(self, sid: str, form_id: str, answer: dict) -> None:
+        self._request(
+            "POST",
+            "/api/session/" + urllib.parse.quote(sid, safe="") + "/form/"
+            + urllib.parse.quote(form_id, safe="") + "/reply",
+            body={"answer": answer},
+        )
+
+    def cancel_form(self, sid: str, form_id: str, message: str = "") -> None:
+        self._request(
+            "DELETE",
+            "/api/session/" + urllib.parse.quote(sid, safe="") + "/form/"
+            + urllib.parse.quote(form_id, safe=""),
+            query={"message": message} if message else None,
+        )
 
     def list_permissions(self, sid: str) -> list[dict]:
         resp = self._request(

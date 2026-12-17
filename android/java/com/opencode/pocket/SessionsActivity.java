@@ -33,10 +33,12 @@ public class SessionsActivity extends Activity {
     private TextView statusView;
     private Button newButton;
     private Button refreshButton;
+    private Button themeButton;
     private boolean resumed = false;
     private boolean loading = false;
     private boolean busyCreate = false;
     private boolean hasLoadedOnce = false;
+    private boolean builtDark = false;
 
     private final Runnable autoRefresh = new Runnable() {
         public void run() {
@@ -50,6 +52,7 @@ public class SessionsActivity extends Activity {
         String dirShort = "";
         String status = "";
         String updatedText = "";
+        String usageShort = "";
         boolean active = false;
         boolean failed = false;
     }
@@ -85,6 +88,7 @@ public class SessionsActivity extends Activity {
                 row.addView(title, Ui.matchWrap());
                 row.addView(meta, Ui.matchWrap());
             }
+            row.setBackgroundColor(Ui.COLOR_BG);
             SessionItem s = items.get(position);
             title.setText(s.title);
             title.setTextColor(s.active ? Ui.COLOR_BLUE : Ui.COLOR_TEXT);
@@ -101,6 +105,12 @@ public class SessionsActivity extends Activity {
                 }
                 sb.append(s.updatedText);
             }
+            if (s.usageShort.length() > 0) {
+                if (sb.length() > 0) {
+                    sb.append(" · ");
+                }
+                sb.append(s.usageShort);
+            }
             meta.setText(sb.toString());
             meta.setTextColor(s.failed ? Ui.COLOR_ERR : Ui.COLOR_MUTED);
             return row;
@@ -115,13 +125,16 @@ public class SessionsActivity extends Activity {
             finish();
             return;
         }
+        Ui.useTheme(this);
+        Ui.applyWindow(this);
+        builtDark = Prefs.isDark(this);
         buildUi();
     }
 
     private void buildUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(0xFFFFFFFF);
+        root.setBackgroundColor(Ui.COLOR_BG);
         int pad = Ui.dp(this, 8);
         root.setPadding(pad, pad, pad, pad);
 
@@ -132,9 +145,15 @@ public class SessionsActivity extends Activity {
         buttons.setOrientation(LinearLayout.HORIZONTAL);
         newButton = Ui.button(this, "Новая");
         refreshButton = Ui.button(this, "Обновить");
+        themeButton = Ui.button(this, Prefs.isDark(this) ? "Светлая" : "Тёмная");
         Button logoutButton = Ui.button(this, "Выход");
+        newButton.setTextSize(12);
+        refreshButton.setTextSize(12);
+        themeButton.setTextSize(12);
+        logoutButton.setTextSize(12);
         buttons.addView(newButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         buttons.addView(refreshButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        buttons.addView(themeButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         buttons.addView(logoutButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         LinearLayout.LayoutParams buttonsLp = Ui.matchWrap();
         Ui.setMargins(buttonsLp, 0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
@@ -144,8 +163,8 @@ public class SessionsActivity extends Activity {
         root.addView(statusView, Ui.matchWrap());
 
         ListView list = new ListView(this);
-        list.setBackgroundColor(0xFFFFFFFF);
-        list.setCacheColorHint(0xFFFFFFFF);
+        list.setBackgroundColor(Ui.COLOR_BG);
+        list.setCacheColorHint(Ui.COLOR_BG);
         adapter = new SessionAdapter();
         list.setAdapter(adapter);
         list.setOnItemClickListener(new android.widget.AdapterView.OnItemClickListener() {
@@ -172,6 +191,11 @@ public class SessionsActivity extends Activity {
                 loadSessions(true);
             }
         });
+        themeButton.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                Ui.toggleTheme(SessionsActivity.this);
+            }
+        });
         logoutButton.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 confirmLogout();
@@ -184,6 +208,11 @@ public class SessionsActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (builtDark != Prefs.isDark(this) || Ui.isDark() != Prefs.isDark(this)) {
+            Ui.useTheme(this);
+            recreate();
+            return;
+        }
         resumed = true;
         loadSessions(items.isEmpty());
     }
@@ -226,7 +255,7 @@ public class SessionsActivity extends Activity {
     }
 
     private void confirmLogout() {
-        new AlertDialog.Builder(this)
+        Ui.dialogBuilder(this)
                 .setTitle("Выход")
                 .setMessage("Завершить сеанс на этом устройстве? Понадобится новый код из pocket pair.")
                 .setPositiveButton("Выйти", new DialogInterface.OnClickListener() {
@@ -257,6 +286,7 @@ public class SessionsActivity extends Activity {
             s.dirShort = o.optString("dir_short", "");
             s.status = o.optString("status", "");
             s.updatedText = o.optString("updated_text", "");
+            s.usageShort = o.optString("usage_short", "");
             s.active = o.optBoolean("active", false);
             s.failed = "ошибка".equals(s.status);
             if (s.id.length() > 0) {
@@ -378,7 +408,7 @@ public class SessionsActivity extends Activity {
                             }
                             statusView.setTextColor(Ui.COLOR_MUTED);
                             statusView.setText("Выберите папку для новой сессии");
-                            new AlertDialog.Builder(SessionsActivity.this)
+                            Ui.dialogBuilder(SessionsActivity.this)
                                     .setTitle("Новая сессия: папка")
                                     .setItems(dirs, new DialogInterface.OnClickListener() {
                                         public void onClick(DialogInterface dialog, int which) {

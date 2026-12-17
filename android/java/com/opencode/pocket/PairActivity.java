@@ -23,6 +23,7 @@ public class PairActivity extends Activity {
     private EditText passwordEdit;
     private Button connectButton;
     private TextView statusView;
+    private boolean builtDark = false;
     private final ExecutorService io = Executors.newSingleThreadExecutor();
 
     @Override
@@ -32,12 +33,24 @@ public class PairActivity extends Activity {
             openSessions();
             return;
         }
+        Ui.useTheme(this);
+        Ui.applyWindow(this);
+        builtDark = Prefs.isDark(this);
         buildUi();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (Prefs.getToken(this).length() == 0 && builtDark != Prefs.isDark(this)) {
+            Ui.useTheme(this);
+            recreate();
+        }
     }
 
     private void buildUi() {
         ScrollView root = new ScrollView(this);
-        root.setBackgroundColor(0xFFFFFFFF);
+        root.setBackgroundColor(Ui.COLOR_BG);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(Ui.dp(this, 14), Ui.dp(this, 14), Ui.dp(this, 14), Ui.dp(this, 14));
@@ -53,11 +66,9 @@ public class PairActivity extends Activity {
         box.addView(intro, introLp);
 
         box.addView(Ui.text(this, "Адрес сервера", 13, Ui.COLOR_TEXT, true));
-        serverEdit = new EditText(this);
+        serverEdit = Ui.edit(this, "https://xxxxx.trycloudflare.com",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         serverEdit.setSingleLine(true);
-        serverEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        serverEdit.setTextSize(15);
-        serverEdit.setHint("https://xxxxx.trycloudflare.com");
         serverEdit.setText(Prefs.getBaseUrl(this));
         box.addView(serverEdit, Ui.matchWrap());
 
@@ -65,11 +76,9 @@ public class PairActivity extends Activity {
         LinearLayout.LayoutParams passLabelLp = Ui.matchWrap();
         Ui.setMargins(passLabelLp, 0, Ui.dp(this, 8), 0, 0);
         box.addView(passLabel, passLabelLp);
-        passwordEdit = new EditText(this);
+        passwordEdit = Ui.edit(this, "Пароль Pocket",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         passwordEdit.setSingleLine(true);
-        passwordEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        passwordEdit.setTextSize(15);
-        passwordEdit.setHint("Пароль Pocket");
         box.addView(passwordEdit, Ui.matchWrap());
 
         connectButton = Ui.button(this, "Войти");

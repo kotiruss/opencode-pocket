@@ -8,6 +8,7 @@ final class Prefs {
     private static final String FILE = "pocket_prefs";
     private static final String KEY_BASE_URL = "base_url";
     private static final String KEY_TOKEN = "token";
+    private static final String KEY_DARK = "dark_theme";
 
     private Prefs() {}
 
@@ -29,6 +30,14 @@ final class Prefs {
 
     static void clearToken(Context ctx) {
         sp(ctx).edit().remove(KEY_TOKEN).commit();
+    }
+
+    static boolean isDark(Context ctx) {
+        return sp(ctx).getBoolean(KEY_DARK, false);
+    }
+
+    static void setDark(Context ctx, boolean dark) {
+        sp(ctx).edit().putBoolean(KEY_DARK, dark).commit();
     }
 
     static String deviceName() {

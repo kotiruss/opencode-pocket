@@ -38,6 +38,13 @@ class FakeOC:
                 "outcome": "succeeded",
                 "model": {"id": "deepseek/test-model"},
                 "agent": "build",
+                "cost": 0.5398643998999993,
+                "tokens": {
+                    "input": 3329042,
+                    "output": 237365,
+                    "reasoning": 270328,
+                    "cache": {"read": 77841872, "write": 0},
+                },
             },
             {
                 "id": "ses_idle",
@@ -81,6 +88,40 @@ class FakeOC:
             {"canonical": "D:\\projects\\opencode-pocket", "name": "", "active": 2},
             {"canonical": "D:\\projects", "name": "", "active": 1},
         ]
+        self.form_records = {
+            "ses_active": [
+                {
+                    "id": "form_1",
+                    "title": "Уточните задачу",
+                    "fields": [
+                        {
+                            "key": "choice", "type": "string", "title": "Вариант", "required": True,
+                            "options": [
+                                {"value": "a", "label": "А", "description": "Первый"},
+                                {"value": "b", "label": "Б"},
+                                "bad",
+                            ],
+                            "custom": True, "evil": "drop",
+                        },
+                        {"key": "count", "type": "number", "title": "Сколько", "minimum": 1, "maximum": 10},
+                        {
+                            "key": "tags", "type": "multiselect", "title": "Метки",
+                            "options": [{"value": "x", "label": "X"},
+                                        {"value": "y", "label": "Y", "description": "Игрек"}],
+                        },
+                        {"key": "secret", "type": "boolean", "title": "Точно?"},
+                        {"key": "bad-no-type"},
+                        "junk",
+                    ],
+                }
+            ]
+        }
+        self.command_records = {
+            "D:\\projects\\opencode-pocket": [
+                {"name": "review", "description": "Проверить изменения"},
+                {"name": "deploy", "description": ""},
+            ],
+        }
 
     def list_sessions(self, limit=25, order="desc", search=None):
         items = self.sessions
@@ -133,6 +174,23 @@ class FakeOC:
 
     def list_projects(self):
         return list(self.projects)
+
+    def list_forms(self, sid):
+        self._find(sid)
+        return list(self.form_records.get(sid, []))
+
+    def reply_form(self, sid, form_id, answer):
+        self.calls.append(("reply_form", sid, form_id, answer))
+
+    def cancel_form(self, sid, form_id, message=""):
+        self.calls.append(("cancel_form", sid, form_id, message))
+
+    def list_commands(self, directory):
+        self.calls.append(("list_commands", directory))
+        return list(self.command_records.get(directory, []))
+
+    def run_command(self, sid, name, text=""):
+        self.calls.append(("run_command", sid, name, text))
 
 
 class AuthTests(unittest.TestCase):
@@ -201,19 +259,82 @@ class AuthTests(unittest.TestCase):
 
 
 class RenderTests(unittest.TestCase):
-    def test_escaping_and_truncation(self):
+    def test_escaping_and_no_truncation(self):
         m = {"id": "1", "type": "user", "time": {"created": 1797500000000}, "text": "<script>alert(1)</script>"}
         html_out, cut = render.render_message(m, now=1797500000)
         self.assertNotIn("<script>", html_out)
         self.assertIn("&lt;script&gt;", html_out)
         self.assertFalse(cut)
-        big = {"id": "2", "type": "user", "time": {"created": 1797500000000}, "text": "z" * (render.TEXT_LIMIT + 100)}
+        # Long messages are shown in full, without any "обрезано" marker.
+        big = {"id": "2", "type": "user", "time": {"created": 1797500000000}, "text": "z" * 50000}
         html_out, cut = render.render_message(big, now=1797500000)
-        self.assertTrue(cut)
-        self.assertIn("обрезано", html_out)
+        self.assertFalse(cut)
+        self.assertIn("z" * 50000, html_out)
+        self.assertNotIn("обрезано", html_out)
         html_full, cut_full = render.render_message(big, full=True, now=1797500000)
         self.assertFalse(cut_full)
-        self.assertEqual(html_full.count("z"), render.TEXT_LIMIT + 100)
+        self.assertEqual(html_full.count("z"), 50000)
+        # Mobile items are also never clipped; `full` only adds reasoning.
+        items = render.mobile_items([big])
+        self.assertEqual(items[0]["text"], "z" * 50000)
+        self.assertNotIn("обрезано", items[0]["text"])
+        long_assistant = {
+            "id": "3", "type": "assistant", "time": {"created": 1797500000000},
+            "content": [
+                {"type": "reasoning", "text": "думаю " * 200},
+                {"type": "text", "text": "q" * 40000},
+            ],
+        }
+        short_items = render.mobile_items([long_assistant])
+        self.assertEqual([i["kind"] for i in short_items], ["assistant"])
+        self.assertEqual(short_items[0]["text"], "q" * 40000)
+        full_items = render.mobile_items([long_assistant], full=True)
+        self.assertEqual([i["kind"] for i in full_items], ["info", "assistant"])
+        self.assertEqual(full_items[0]["text"], ("думаю " * 200).rstrip())
+        self.assertEqual(full_items[1]["text"], "q" * 40000)
+        # HTML reasoning: compact placeholder by default, full text with full=True.
+        html_short, _ = render.render_message(long_assistant, now=1797500000)
+        self.assertIn("[размышления:", html_short)
+        self.assertNotIn("думаю думаю", html_short)
+        self.assertIn("q" * 40000, html_short)
+        html_long, _ = render.render_message(long_assistant, full=True, now=1797500000)
+        self.assertIn("думаю думаю", html_long)
+        self.assertIn("q" * 40000, html_long)
+
+    def test_session_usage(self):
+        oc = FakeOC()
+        usage = render.session_usage(oc.get_session("ses_active"))
+        self.assertEqual(usage["cost"], 0.5398643998999993)
+        self.assertEqual(usage["cost_text"], "$0.5399")
+        self.assertEqual(usage["tokens"], {
+            "input": 3329042,
+            "output": 237365,
+            "reasoning": 270328,
+            "cache": {"read": 77841872, "write": 0},
+        })
+        self.assertEqual(
+            usage["tokens_text"],
+            "вход 3 329 042 · выход 237 365 · размышления 270 328 · кэш: чтение 77 841 872, запись 0",
+        )
+        self.assertEqual(usage["usage_short"], "$0.5399 · вх 3.33M · вых 237.4K · кэш 77.84M")
+        zero = render.session_usage(oc.get_session("ses_idle"))
+        self.assertEqual(zero["cost"], 0.0)
+        self.assertEqual(zero["cost_text"], "$0")
+        self.assertEqual(zero["usage_short"], "$0")
+        self.assertEqual(zero["tokens"]["input"], 0)
+        self.assertEqual(zero["tokens"]["cache"], {"read": 0, "write": 0})
+        tiny = render.session_usage({
+            "cost": 0.00001,
+            "tokens": {"input": 999, "output": 1000, "cache": {"read": 0, "write": 5}},
+        })
+        self.assertEqual(tiny["cost_text"], "$0.000010")
+        self.assertEqual(tiny["usage_short"], "$0.000010 · вх 999 · вых 1K")
+        broken = render.session_usage({"cost": "oops", "tokens": {"input": -5, "output": "x", "cache": None}})
+        self.assertEqual(broken["cost"], 0.0)
+        self.assertEqual(broken["tokens"]["input"], 0)
+        self.assertEqual(broken["tokens"]["output"], 0)
+        self.assertEqual(render.session_usage({"cost": float("nan")})["cost"], 0.0)
+        self.assertEqual(render.session_usage(None)["cost_text"], "$0")
 
     def test_session_page_hides_reasoning_and_escapes(self):
         oc = FakeOC()
@@ -232,12 +353,26 @@ class RenderTests(unittest.TestCase):
         self.assertIn('value="reject"', html_out)
         self.assertIn("Остановить выполнение", html_out)
         self.assertNotIn('http-equiv="refresh"', html_out)
+        self.assertIn("Расход:", html_out)
+        self.assertIn("$0.5399", html_out)
+        self.assertIn("вход 3 329 042", html_out)
+        self.assertIn("выход 237 365", html_out)
+        self.assertIn("кэш: чтение 77 841 872, запись 0", html_out)
+        self.assertIn("Показать размышления", html_out)
+        # Long messages are rendered fully on the HTML page too.
+        long_m = {"id": "m9", "type": "user", "time": {"created": 1797500000000},
+                  "text": "длинно " * 3000}
+        html_long, _ = render.render_session(sess, [long_m], True, [], "ses_active", "csrf123",
+                                             now=1797500000)
+        self.assertIn("длинно " * 3000, html_long)
+        self.assertNotIn("обрезано", html_long)
         # full mode shows reasoning
         html_full, _ = render.render_session(
             sess, oc.messages["ses_active"], False, [], "ses_active", "csrf123", full=True
         )
         self.assertIn("секретные размышления", html_full)
         self.assertNotIn("Остановить выполнение", html_full)
+        self.assertIn("Скрыть размышления", html_full)
 
     def test_live_refresh_only_when_enabled(self):
         oc = FakeOC()
@@ -331,6 +466,8 @@ class WebTests(unittest.TestCase):
         self.assertIn("[выполняется]", text)
         self.assertIn("ошибка", text)
         self.assertIn("/s/ses_active", text)
+        self.assertIn("$0.5399", text)
+        self.assertIn("кэш 77.84M", text)
         # search passes through to API
         status, text, _, _ = self.req("GET", "/?q=" + urllib.parse.quote("Старая"), cookie=cookie)
         self.assertEqual(status, 200)
@@ -345,6 +482,11 @@ class WebTests(unittest.TestCase):
         self.assertIn("Остановить выполнение", text)
         self.assertIn("&lt;b&gt;мир&lt;/b&gt;", text)
         self.assertNotIn("секретные размышления", text)
+        self.assertIn("Расход:", text)
+        self.assertIn("$0.5399", text)
+        self.assertIn("вход 3 329 042", text)
+        self.assertIn("Показать размышления", text)
+        self.assertNotIn("обрезано", text)
 
         # get csrf token from page
         marker = 'name="csrf" value="'
@@ -479,6 +621,18 @@ class WebTests(unittest.TestCase):
         self.assertEqual(by_id["ses_active"]["status"], "выполняется")
         self.assertEqual(by_id["ses_idle"]["status"], "ошибка")
         self.assertIn("dir_short", by_id["ses_active"])
+        active_row = by_id["ses_active"]
+        self.assertEqual(active_row["cost"], 0.5398643998999993)
+        self.assertEqual(active_row["cost_text"], "$0.5399")
+        self.assertEqual(active_row["tokens"], {
+            "input": 3329042, "output": 237365, "reasoning": 270328,
+            "cache": {"read": 77841872, "write": 0},
+        })
+        self.assertIn("вход 3 329 042", active_row["tokens_text"])
+        self.assertEqual(active_row["usage_short"], "$0.5399 · вх 3.33M · вых 237.4K · кэш 77.84M")
+        self.assertEqual(by_id["ses_idle"]["cost"], 0.0)
+        self.assertEqual(by_id["ses_idle"]["cost_text"], "$0")
+        self.assertEqual(by_id["ses_idle"]["usage_short"], "$0")
 
         st, data = self.api("GET", "/api/m/sessions?q=" + urllib.parse.quote("Старая"), token=api_token)
         self.assertEqual([s["id"] for s in data["sessions"]], ["ses_idle"])
@@ -491,9 +645,30 @@ class WebTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(data["session"]["active"])
         self.assertEqual(data["session"]["title"], "Активная <сессия>")
+        self.assertEqual(data["session"]["cost"], 0.5398643998999993)
+        self.assertEqual(data["session"]["cost_text"], "$0.5399")
+        self.assertEqual(data["session"]["tokens"]["input"], 3329042)
+        self.assertEqual(data["session"]["tokens"]["cache"]["read"], 77841872)
+        self.assertIn("выход 237 365", data["session"]["tokens_text"])
+        self.assertEqual(data["session"]["usage_short"], "$0.5399 · вх 3.33M · вых 237.4K · кэш 77.84M")
         self.assertEqual(len(data["permissions"]), 1)
         self.assertEqual(data["permissions"][0]["id"], "perm_1")
         self.assertEqual(data["permissions"][0]["resources"], "rm -rf /tmp/x")
+        self.assertEqual(len(data["forms"]), 1)
+        form = data["forms"][0]
+        self.assertEqual(form["id"], "form_1")
+        self.assertEqual(form["title"], "Уточните задачу")
+        fields = {f["key"]: f for f in form["fields"]}
+        self.assertEqual(set(fields), {"choice", "count", "tags", "secret"})
+        self.assertNotIn("evil", fields["choice"])
+        self.assertTrue(fields["choice"]["required"])
+        self.assertEqual(fields["choice"]["options"], [
+            {"value": "a", "label": "А", "description": "Первый"},
+            {"value": "b", "label": "Б"},
+        ])
+        self.assertEqual(fields["count"]["minimum"], 1)
+        self.assertEqual(fields["count"]["maximum"], 10)
+        self.assertEqual([o["value"] for o in fields["tags"]["options"]], ["x", "y"])
         kinds = [i["kind"] for i in data["items"]]
         for expected in ("user", "assistant", "tool"):
             self.assertIn(expected, kinds)
@@ -506,8 +681,65 @@ class WebTests(unittest.TestCase):
         error_tools = [i for i in data["items"] if i["kind"] == "tool" and i["status"] == "error"]
         self.assertTrue(error_tools)
         self.assertNotIn("секретные размышления", text_all)
+        self.assertNotIn("обрезано", text_all)
         st, full_data = self.api("GET", "/api/m/session/ses_active?full=1", token=api_token)
         self.assertTrue(any(i["who"] == "Размышления" and "секретные размышления" in i["text"] for i in full_data["items"]))
+
+        # Slash commands for the session's project directory.
+        st, data = self.api("GET", "/api/m/session/ses_active/commands", token=api_token)
+        self.assertEqual(st, 200, data)
+        self.assertEqual(data["commands"], [
+            {"name": "review", "description": "Проверить изменения"},
+            {"name": "deploy", "description": ""},
+        ])
+        self.assertIn(("list_commands", "D:\\projects\\opencode-pocket"), self.oc.calls)
+        st, data = self.api("POST", "/api/m/session/ses_active/command", token=api_token,
+                            body={"name": "deploy", "text": "prod --now"})
+        self.assertEqual(st, 200, data)
+        self.assertIn(("run_command", "ses_active", "deploy", "prod --now"), self.oc.calls)
+        for bad in ({"name": "", "text": "x"}, {"name": "bad\nname"}, {"name": "bad\rname"},
+                    {"name": "x" * 129}, {"name": "ok", "text": "y" * 20001}):
+            st, _ = self.api("POST", "/api/m/session/ses_active/command", token=api_token, body=bad)
+            self.assertEqual(st, 400, bad)
+        self.assertEqual(sum(1 for c in self.oc.calls if c[0] == "run_command"), 1)
+
+        # Agent form replies and cancellations.
+        answer = {"choice": "a", "count": 3, "tags": ["x", "y"], "secret": True}
+        st, data = self.api("POST", "/api/m/session/ses_active/form/reply", token=api_token,
+                            body={"form_id": "form_1", "answer": answer})
+        self.assertEqual(st, 200, data)
+        self.assertIn(("reply_form", "ses_active", "form_1", answer), self.oc.calls)
+        bad_form_bodies = [
+            {"answer": {}},
+            {"form_id": "", "answer": {}},
+            {"form_id": "f" * 201, "answer": {}},
+            {"form_id": "form_1", "answer": []},
+            {"form_id": "form_1", "answer": {"x": {"nested": 1}}},
+            {"form_id": "form_1", "answer": {"x": [1, 2]}},
+            {"form_id": "form_1", "answer": {"x": float("nan")}},
+            {"form_id": "form_1", "answer": {"x": "y" * 20001}},
+            {"form_id": "form_1", "answer": {"x" * 129: "v"}},
+            {"form_id": "form_1", "answer": {"k%d" % i: 1 for i in range(101)}},
+        ]
+        for bad in bad_form_bodies:
+            st, data = self.api("POST", "/api/m/session/ses_active/form/reply", token=api_token, body=bad)
+            self.assertEqual(st, 400, (bad, data))
+        self.assertEqual(sum(1 for c in self.oc.calls if c[0] == "reply_form"), 1)
+
+        st, data = self.api("POST", "/api/m/session/ses_active/form/cancel", token=api_token,
+                            body={"form_id": "form_1", "message": "Не сейчас"})
+        self.assertEqual(st, 200, data)
+        self.assertIn(("cancel_form", "ses_active", "form_1", "Не сейчас"), self.oc.calls)
+        st, data = self.api("POST", "/api/m/session/ses_active/form/cancel", token=api_token,
+                            body={"form_id": "form_1"})
+        self.assertEqual(st, 200, data)
+        self.assertIn(("cancel_form", "ses_active", "form_1", ""), self.oc.calls)
+        for bad in ({"form_id": "form_1", "message": "m" * 501},
+                    {"form_id": "form_1", "message": 5},
+                    {"form_id": ["x"]}, {"message": "x"}):
+            st, data = self.api("POST", "/api/m/session/ses_active/form/cancel", token=api_token, body=bad)
+            self.assertEqual(st, 400, (bad, data))
+        self.assertEqual(sum(1 for c in self.oc.calls if c[0] == "cancel_form"), 2)
 
         st, data = self.api("POST", "/api/m/session/ses_active/send", token=api_token, body={"text": "из apk"})
         self.assertEqual(st, 200)
@@ -633,11 +865,74 @@ class OpenCodeClientTests(unittest.TestCase):
             def list_permissions(self, sid):
                 return [{"id": "p1"}]
 
-        sess, messages, active, perms = FakeClient().session_snapshot("ses_1", limit=5)
+            def list_forms(self, sid):
+                return [{"id": "f1", "fields": []}]
+
+        sess, messages, active, perms, forms = FakeClient().session_snapshot("ses_1", limit=5)
         self.assertEqual(sess["id"], "ses_1")
         self.assertEqual(messages, [{"id": "m1"}])
         self.assertIn("ses_1", active)
         self.assertEqual(perms[0]["id"], "p1")
+        self.assertEqual(forms[0]["id"], "f1")
+
+        class NoFormsClient(FakeClient):
+            def list_forms(self, sid):
+                raise OCError(404, "not found")
+
+        sess, messages, active, perms, forms = NoFormsClient().session_snapshot("ses_1", limit=5)
+        self.assertEqual(forms, [])
+
+        class BrokenFormsClient(FakeClient):
+            def list_forms(self, sid):
+                raise OCError(500, "boom")
+
+        with self.assertRaises(OCError):
+            BrokenFormsClient().session_snapshot("ses_1", limit=5)
+
+    def test_command_and_form_requests(self):
+        client = OpenCodeClient("http://127.0.0.1:1", timeout=0.01)
+        with mock.patch.object(client, "_request", return_value={"data": [
+            {"name": "review", "description": "Review"},
+            {"name": "  "},
+            "junk",
+            {"name": "deploy"},
+        ]}) as req:
+            cmds = client.list_commands("D:\\projects\\demo")
+        req.assert_called_once_with("GET", "/api/command", query={"location[directory]": "D:\\projects\\demo"})
+        self.assertEqual(cmds, [
+            {"name": "review", "description": "Review"},
+            {"name": "deploy", "description": ""},
+        ])
+
+        with mock.patch.object(client, "_request", return_value=None) as req:
+            client.run_command("ses_1", "deploy", "prod --now")
+        req.assert_called_once_with("POST", "/api/session/ses_1/command",
+                                    body={"name": "deploy", "text": "prod --now"})
+
+        with mock.patch.object(client, "_request", return_value={"data": [{"id": "f1"}, "junk"]}) as req:
+            forms = client.list_forms("ses_1")
+        req.assert_called_once_with("GET", "/api/session/ses_1/form")
+        self.assertEqual(forms, [{"id": "f1"}])
+
+        with mock.patch.object(client, "_request", return_value=None) as req:
+            client.reply_form("ses_1", "form_1", {"choice": "a"})
+        req.assert_called_once_with("POST", "/api/session/ses_1/form/form_1/reply",
+                                    body={"answer": {"choice": "a"}})
+
+        with mock.patch.object(client, "_request", return_value=None) as req:
+            client.cancel_form("ses_1", "form_1", "не сейчас")
+        req.assert_called_once_with("DELETE", "/api/session/ses_1/form/form_1",
+                                    query={"message": "не сейчас"})
+
+        with mock.patch.object(client, "_request", return_value=None) as req:
+            client.cancel_form("ses_1", "form_1")
+        req.assert_called_once_with("DELETE", "/api/session/ses_1/form/form_1", query=None)
+
+        # Session and form IDs are URL-quoted in path segments.
+        with mock.patch.object(client, "_request", return_value=None) as req:
+            client.reply_form("ses/1", "form/1", {})
+        req.assert_called_once_with("POST", "/api/session/ses%2F1/form/form%2F1/reply",
+                                    body={"answer": {}})
 
     def test_timeout_error_is_friendly(self):
         client = OpenCodeClient("http://127.0.0.1:1", timeout=0.01)

@@ -1,6 +1,8 @@
 package com.opencode.pocket;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
@@ -19,10 +21,14 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** One session: messages, permission requests, prompt input, interrupt, polling. */
+/** One session: messages, forms, commands, permissions, prompt input, interrupt, 5 s auto-refresh. */
 public class SessionActivity extends Activity {
     private static final int POLL_MS = 5000;
 
@@ -30,31 +36,55 @@ public class SessionActivity extends Activity {
     private final Handler ui = new Handler();
 
     private String sid;
-    private boolean full = false;
     private boolean resumed = false;
     private boolean loading = false;
     private boolean sending = false;
     private boolean permissionBusy = false;
+    private boolean formBusy = false;
+    private boolean commandsBusy = false;
+    private boolean commandBusy = false;
     private boolean firstRender = true;
-    private boolean reloadPending = false;
-    private String lastSignature = "";
-    /** Ключи tool-блоков, раскрытых пользователем (по умолчанию все свёрнуты). */
-    private final java.util.HashSet<String> expandedTools = new java.util.HashSet<String>();
+    private boolean builtDark = false;
+    private String lastMessagesSig = "";
+    private String lastFormsSig = "";
+    /** Ключи tool-блоков и synthetic, раскрытых пользователем (по умолчанию свёрнуты). */
+    private final HashSet<String> expandedTools = new HashSet<String>();
+    private final ArrayList<FormView> formViews = new ArrayList<FormView>();
+    private final HashMap<String, Map<String, Object>> savedFormValues =
+            new HashMap<String, Map<String, Object>>();
 
     private TextView titleView;
     private TextView metaView;
+    private TextView usageView;
     private TextView statusView;
-    private Button refreshButton;
-    private Button fullButton;
+    private Button commandsButton;
+    private Button themeButton;
     private Button stopButton;
     private Button sendButton;
     private EditText input;
     private ScrollView scroll;
     private LinearLayout content;
+    private LinearLayout permissionsBox;
+    private LinearLayout formsBox;
+    private LinearLayout messagesBox;
 
     private final Runnable poll = new Runnable() {
         public void run() {
+            if (loading) {
+                schedulePoll();
+                return;
+            }
             load(false);
+        }
+    };
+
+    private final FormView.Listener formListener = new FormView.Listener() {
+        public void onSubmit(String formId, JSONObject answer) {
+            replyForm(formId, answer);
+        }
+
+        public void onCancel(String formId) {
+            cancelForm(formId);
         }
     };
 
@@ -77,6 +107,9 @@ public class SessionActivity extends Activity {
             finish();
             return;
         }
+        Ui.useTheme(this);
+        Ui.applyWindow(this);
+        builtDark = Prefs.isDark(this);
         buildUi();
         String title = getIntent().getStringExtra("title");
         if (title != null && title.length() > 0) {
@@ -87,7 +120,7 @@ public class SessionActivity extends Activity {
     private void buildUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(0xFFFFFFFF);
+        root.setBackgroundColor(Ui.COLOR_BG);
         int pad = Ui.dp(this, 8);
         root.setPadding(pad, pad, pad, Ui.dp(this, 6));
 
@@ -99,63 +132,70 @@ public class SessionActivity extends Activity {
         metaView = Ui.text(this, "", 12, Ui.COLOR_MUTED, false);
         root.addView(metaView, Ui.matchWrap());
 
+        usageView = Ui.text(this, "", 12, Ui.COLOR_MUTED, false);
+        root.addView(usageView, Ui.matchWrap());
+
         statusView = Ui.text(this, "", 12, Ui.COLOR_MUTED, false);
         root.addView(statusView, Ui.matchWrap());
 
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
-        refreshButton = Ui.button(this, "Обновить");
-        fullButton = Ui.button(this, "Полностью");
+        commandsButton = Ui.button(this, "Команды");
+        commandsButton.setTextColor(Ui.COLOR_BLUE);
+        themeButton = Ui.button(this, Prefs.isDark(this) ? "Светлая" : "Тёмная");
         stopButton = Ui.button(this, "Стоп");
         stopButton.setTextColor(Ui.COLOR_ERR);
         stopButton.setVisibility(View.GONE);
-        buttons.addView(refreshButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        buttons.addView(fullButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        commandsButton.setTextSize(12);
+        themeButton.setTextSize(12);
+        stopButton.setTextSize(12);
+        buttons.addView(commandsButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        buttons.addView(themeButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         buttons.addView(stopButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         LinearLayout.LayoutParams buttonsLp = Ui.matchWrap();
         Ui.setMargins(buttonsLp, 0, Ui.dp(this, 2), 0, Ui.dp(this, 4));
         root.addView(buttons, buttonsLp);
 
         scroll = new ScrollView(this);
-        scroll.setBackgroundColor(0xFFFFFFFF);
+        scroll.setBackgroundColor(Ui.COLOR_BG);
         content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
+
+        permissionsBox = new LinearLayout(this);
+        permissionsBox.setOrientation(LinearLayout.VERTICAL);
+        content.addView(permissionsBox, Ui.matchWrap());
+
+        formsBox = new LinearLayout(this);
+        formsBox.setOrientation(LinearLayout.VERTICAL);
+        content.addView(formsBox, Ui.matchWrap());
+
+        messagesBox = new LinearLayout(this);
+        messagesBox.setOrientation(LinearLayout.VERTICAL);
+        content.addView(messagesBox, Ui.matchWrap());
+
         scroll.addView(content, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         LinearLayout inputRow = new LinearLayout(this);
         inputRow.setOrientation(LinearLayout.HORIZONTAL);
         inputRow.setGravity(Gravity.BOTTOM);
-        input = new EditText(this);
-        input.setHint("Сообщение агенту…");
-        input.setTextSize(15);
-        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        input = Ui.edit(this, "Сообщение агенту…",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         input.setMinLines(1);
         input.setMaxLines(3);
-        int ip = Ui.dp(this, 6);
-        input.setPadding(ip, ip, ip, ip);
         inputRow.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         sendButton = Ui.button(this, "Отправить");
         inputRow.addView(sendButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(inputRow, Ui.matchWrap());
 
-        refreshButton.setOnClickListener(new View.OnClickListener() {
+        commandsButton.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
-                load(true);
+                openCommands();
             }
         });
-        fullButton.setOnClickListener(new View.OnClickListener() {
+        themeButton.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
-                full = !full;
-                fullButton.setText(full ? "Кратко" : "Полностью");
-                lastSignature = "";
-                if (loading) {
-                    reloadPending = true;
-                    return;
-                }
-                statusView.setTextColor(Ui.COLOR_MUTED);
-                statusView.setText(full ? "Загрузка полного текста…" : "Загрузка краткого текста…");
-                load(false);
+                Ui.toggleTheme(SessionActivity.this);
             }
         });
         stopButton.setOnClickListener(new View.OnClickListener() {
@@ -175,6 +215,11 @@ public class SessionActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (builtDark != Prefs.isDark(this) || Ui.isDark() != Prefs.isDark(this)) {
+            Ui.useTheme(this);
+            recreate();
+            return;
+        }
         resumed = true;
         load(firstRender);
     }
@@ -237,14 +282,21 @@ public class SessionActivity extends Activity {
         });
     }
 
-    private void schedulePoll(boolean active) {
+    /** Автообновление работает всё время, пока открыт экран сессии (раз в 5 секунд). */
+    private void schedulePoll() {
         if (!resumed) {
             return;
         }
         ui.removeCallbacks(poll);
-        if (active) {
-            ui.postDelayed(poll, POLL_MS);
+        ui.postDelayed(poll, POLL_MS);
+    }
+
+    private void pollSoon(long delayMs) {
+        if (!resumed) {
+            return;
         }
+        ui.removeCallbacks(poll);
+        ui.postDelayed(poll, delayMs);
     }
 
     private void load(boolean showLoading) {
@@ -252,50 +304,40 @@ public class SessionActivity extends Activity {
             return;
         }
         loading = true;
-        if (showLoading && content.getChildCount() == 0) {
+        if (showLoading && firstRender) {
             setStatus(Ui.COLOR_MUTED, "Загрузка…");
         }
-        final String path = "/api/m/session/" + ApiClient.urlEncode(sid) + (full ? "?full=1" : "");
+        final String path = "/api/m/session/" + ApiClient.urlEncode(sid);
         callApi("GET", path, null, new ApiCallback() {
             public void onSuccess(JSONObject res) {
                 loading = false;
-                if (reloadPending) {
-                    reloadPending = false;
-                    load(false);
-                    return;
-                }
                 boolean active = false;
+                boolean ok = true;
                 try {
                     active = render(res);
                 } catch (Throwable t) {
+                    ok = false;
                     setStatus(Ui.COLOR_ERR, "Ошибка разбора ответа: " + t.getClass().getSimpleName());
                 }
-                schedulePoll(active);
+                if (ok) {
+                    setStatus(Ui.COLOR_MUTED, active
+                            ? "Агент выполняется · автообновление 5 с"
+                            : "Автообновление 5 с");
+                }
+                schedulePoll();
             }
 
             public void onError(ApiException e) {
                 loading = false;
-                if (reloadPending) {
-                    reloadPending = false;
-                    load(false);
-                    return;
-                }
                 boolean transientError = e.status == 0 || e.status == 502 || e.status == 503 || e.status == 504;
-                if (transientError && content.getChildCount() > 0) {
+                if (transientError && !firstRender) {
                     // Уже показанные сообщения не сбрасываем и не пугаем красной ошибкой
                     // из-за короткого обрыва связи — просто повторяем запрос.
                     setStatus(Ui.COLOR_WARN, "Нет связи. Повторяю…");
-                    if (resumed) {
-                        ui.removeCallbacks(poll);
-                        ui.postDelayed(poll, 4000);
-                    }
                 } else {
                     setStatus(Ui.COLOR_ERR, "Ошибка: " + e.getMessage());
-                    if (resumed) {
-                        ui.removeCallbacks(poll);
-                        ui.postDelayed(poll, transientError ? 5000 : 8000);
-                    }
                 }
+                pollSoon(POLL_MS);
             }
         });
     }
@@ -312,6 +354,31 @@ public class SessionActivity extends Activity {
         return shortName;
     }
 
+    private static String buildFormsSignature(JSONArray forms) {
+        if (forms == null) {
+            return "";
+        }
+        StringBuilder sig = new StringBuilder();
+        for (int i = 0; i < forms.length(); i++) {
+            JSONObject f = forms.optJSONObject(i);
+            if (f == null) {
+                continue;
+            }
+            sig.append("F:").append(f.optString("id")).append(':').append(f.optString("title")).append(':');
+            JSONArray fields = f.optJSONArray("fields");
+            if (fields != null) {
+                for (int j = 0; j < fields.length(); j++) {
+                    JSONObject field = fields.optJSONObject(j);
+                    if (field != null) {
+                        sig.append(field.toString()).append('\u0002');
+                    }
+                }
+            }
+            sig.append('\u0003');
+        }
+        return sig.toString();
+    }
+
     /** Updates UI from the API response; returns whether the session is active. */
     private boolean render(JSONObject res) {
         JSONObject sess = res.optJSONObject("session");
@@ -324,6 +391,8 @@ public class SessionActivity extends Activity {
         String dirShort = sess.optString("dir_short", "");
         String model = shortModel(sess.optString("model", ""));
         String updatedText = sess.optString("updated_text", "");
+        String costText = sess.optString("cost_text", "");
+        String tokensText = sess.optString("tokens_text", "");
 
         titleView.setText(title);
         StringBuilder meta = new StringBuilder();
@@ -346,13 +415,30 @@ public class SessionActivity extends Activity {
             meta.append(updatedText);
         }
         metaView.setText(meta.toString());
+
+        StringBuilder usage = new StringBuilder();
+        if (costText.length() > 0 || tokensText.length() > 0) {
+            usage.append("Расход: ");
+            if (costText.length() > 0) {
+                usage.append(costText);
+            }
+            if (tokensText.length() > 0) {
+                if (costText.length() > 0) {
+                    usage.append(" · ");
+                }
+                usage.append(tokensText);
+            }
+        }
+        usageView.setText(usage.toString());
+        usageView.setVisibility(usage.length() > 0 ? View.VISIBLE : View.GONE);
         stopButton.setVisibility(active ? View.VISIBLE : View.GONE);
 
         JSONArray perms = res.optJSONArray("permissions");
+        JSONArray forms = res.optJSONArray("forms");
         JSONArray items = res.optJSONArray("items");
 
         StringBuilder sig = new StringBuilder();
-        sig.append(full).append('|').append(title).append('|').append(dirShort).append('|').append(model);
+        sig.append(title).append('|').append(dirShort).append('|').append(model);
         if (perms != null) {
             for (int i = 0; i < perms.length(); i++) {
                 JSONObject p = perms.optJSONObject(i);
@@ -360,7 +446,8 @@ public class SessionActivity extends Activity {
                     continue;
                 }
                 sig.append("|P:").append(p.optString("id")).append(':').append(p.optString("action"))
-                        .append(':').append(p.optString("resources"));
+                        .append(':').append(p.optString("resources"))
+                        .append(':').append(p.optString("message"));
             }
         }
         if (items != null) {
@@ -375,49 +462,37 @@ public class SessionActivity extends Activity {
                         .append(':').append(it.optString("text").hashCode());
             }
         }
-        String signature = sig.toString();
-        if (signature.equals(lastSignature)) {
+        String messagesSignature = sig.toString();
+        String formsSignature = buildFormsSignature(forms);
+        boolean messagesChanged = !messagesSignature.equals(lastMessagesSig);
+        boolean formsChanged = !formsSignature.equals(lastFormsSig);
+        if (!messagesChanged && !formsChanged) {
             return active;
         }
-        lastSignature = signature;
+        boolean wasFirst = firstRender;
+        lastMessagesSig = messagesSignature;
+        lastFormsSig = formsSignature;
 
         int oldY = scroll.getScrollY();
         boolean wasAtBottom = firstRender || content.getHeight() == 0
                 || (oldY + scroll.getHeight() >= content.getHeight() - Ui.dp(this, 80));
-        content.removeAllViews();
 
-        if (perms != null) {
-            for (int i = 0; i < perms.length(); i++) {
-                JSONObject p = perms.optJSONObject(i);
-                if (p != null) {
-                    content.addView(buildPermissionBox(p));
-                }
-            }
+        if (formsChanged) {
+            rebuildForms(forms);
         }
-        if (items != null) {
-            for (int i = 0; i < items.length(); i++) {
-                JSONObject it = items.optJSONObject(i);
-                if (it == null) {
-                    continue;
-                }
-                View block = buildItemView(it);
-                if (block != null) {
-                    content.addView(block);
-                }
-            }
-        }
-        if (content.getChildCount() == 0) {
-            TextView empty = Ui.text(this, "Сообщений пока нет.", 13, Ui.COLOR_MUTED, false);
-            LinearLayout.LayoutParams emptyLp = Ui.matchWrap();
-            emptyLp.setMargins(0, Ui.dp(this, 8), 0, 0);
-            content.addView(empty, emptyLp);
+        if (messagesChanged || wasFirst) {
+            rebuildMessages(perms, items);
         }
 
-        final boolean scrollToBottom = wasAtBottom;
+        boolean hasFormsNow = forms != null && forms.length() > 0;
+        final boolean scrollTop = formsChanged && hasFormsNow || wasFirst && hasFormsNow;
+        final boolean scrollToBottom = !scrollTop && wasAtBottom;
         final int restoreY = oldY;
         scroll.post(new Runnable() {
             public void run() {
-                if (scrollToBottom) {
+                if (scrollTop) {
+                    scroll.scrollTo(0, 0);
+                } else if (scrollToBottom) {
                     scroll.fullScroll(View.FOCUS_DOWN);
                 } else {
                     scroll.scrollTo(0, restoreY);
@@ -426,6 +501,74 @@ public class SessionActivity extends Activity {
         });
         firstRender = false;
         return active;
+    }
+
+    private void captureOpenForms() {
+        for (FormView fv : formViews) {
+            String id = fv.getFormId();
+            if (id.length() > 0) {
+                savedFormValues.put(id, fv.captureValues());
+            }
+        }
+    }
+
+    private void rebuildForms(JSONArray forms) {
+        captureOpenForms();
+        formsBox.removeAllViews();
+        formViews.clear();
+        HashSet<String> currentIds = new HashSet<String>();
+        if (forms != null) {
+            for (int i = 0; i < forms.length(); i++) {
+                JSONObject f = forms.optJSONObject(i);
+                if (f == null) {
+                    continue;
+                }
+                String id = f.optString("id", "");
+                if (id.length() == 0) {
+                    continue;
+                }
+                currentIds.add(id);
+                FormView fv = new FormView(this, f, savedFormValues.get(id), formListener);
+                formViews.add(fv);
+                formsBox.addView(fv);
+            }
+        }
+        savedFormValues.keySet().retainAll(currentIds);
+    }
+
+    private void rebuildMessages(JSONArray perms, JSONArray items) {
+        permissionsBox.removeAllViews();
+        messagesBox.removeAllViews();
+        int permCount = 0;
+        if (perms != null) {
+            for (int i = 0; i < perms.length(); i++) {
+                JSONObject p = perms.optJSONObject(i);
+                if (p != null) {
+                    permissionsBox.addView(buildPermissionBox(p));
+                    permCount++;
+                }
+            }
+        }
+        int itemCount = 0;
+        if (items != null) {
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject it = items.optJSONObject(i);
+                if (it == null) {
+                    continue;
+                }
+                View block = buildItemView(it);
+                if (block != null) {
+                    messagesBox.addView(block);
+                    itemCount++;
+                }
+            }
+        }
+        if (permCount == 0 && itemCount == 0) {
+            TextView empty = Ui.text(this, "Сообщений пока нет.", 13, Ui.COLOR_MUTED, false);
+            LinearLayout.LayoutParams emptyLp = Ui.matchWrap();
+            emptyLp.setMargins(0, Ui.dp(this, 8), 0, 0);
+            messagesBox.addView(empty, emptyLp);
+        }
     }
 
     private LinearLayout buildPermissionBox(JSONObject p) {
@@ -532,7 +675,7 @@ public class SessionActivity extends Activity {
 
         if (collapsible) {
             // Вызов инструмента и содержимое synthetic по умолчанию свёрнуты;
-            // тап по блоку раскрывает/сворачивает.
+            // полный текст раскрывается тапом по блоку.
             String key = it.optString("id", "");
             if (key.length() == 0) {
                 key = kind + "|" + who + "|" + time;
@@ -546,7 +689,7 @@ public class SessionActivity extends Activity {
             block.addView(headerView, Ui.matchWrap());
             if (text.length() > 0) {
                 final TextView body = Ui.text(this, text, 13,
-                        toolError ? Ui.COLOR_ERR : 0xFF333333, false);
+                        toolError ? Ui.COLOR_ERR : Ui.COLOR_BODY, false);
                 body.setVisibility(expanded[0] ? View.VISIBLE : View.GONE);
                 LinearLayout.LayoutParams bodyLp = Ui.matchWrap();
                 bodyLp.setMargins(0, Ui.dp(this, 3), 0, 0);
@@ -572,7 +715,7 @@ public class SessionActivity extends Activity {
             if (isError) {
                 textColor = Ui.COLOR_ERR;
             } else if (isInfo || isSynthetic) {
-                textColor = 0xFF333333;
+                textColor = Ui.COLOR_BODY;
             }
             float sp = (isUser || "assistant".equals(kind) || isError) ? 15 : 13;
             block.addView(Ui.text(this, text, sp, textColor, false), Ui.matchWrap());
@@ -584,6 +727,169 @@ public class SessionActivity extends Activity {
         return block;
     }
 
+    // -------------------------------------------------------------- commands
+    private void openCommands() {
+        if (commandsBusy) {
+            return;
+        }
+        commandsBusy = true;
+        setStatus(Ui.COLOR_MUTED, "Загрузка команд…");
+        callApi("GET", "/api/m/session/" + ApiClient.urlEncode(sid) + "/commands", null, new ApiCallback() {
+            public void onSuccess(JSONObject res) {
+                commandsBusy = false;
+                JSONArray arr = res.optJSONArray("commands");
+                final ArrayList<String> names = new ArrayList<String>();
+                final ArrayList<String> labels = new ArrayList<String>();
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject cmd = arr.optJSONObject(i);
+                        if (cmd == null) {
+                            continue;
+                        }
+                        String name = cmd.optString("name", "").trim();
+                        if (name.length() == 0) {
+                            continue;
+                        }
+                        String desc = cmd.optString("description", "").trim();
+                        names.add(name);
+                        labels.add("/" + name + (desc.length() > 0 ? " — " + desc : ""));
+                    }
+                }
+                setStatus(Ui.COLOR_MUTED, "Автообновление 5 с");
+                if (names.isEmpty()) {
+                    setStatus(Ui.COLOR_WARN, "Команды не найдены. Добавьте .opencode/commands/*.md");
+                    return;
+                }
+                final String[] nameArr = names.toArray(new String[0]);
+                String[] labelArr = labels.toArray(new String[0]);
+                Ui.dialogBuilder(SessionActivity.this)
+                        .setTitle("Команды OpenCode")
+                        .setItems(labelArr, new DialogInterface.OnClickListener() {
+                            public void onClick(DialogInterface dialog, int which) {
+                                askCommandArgs(nameArr[which]);
+                            }
+                        })
+                        .setNegativeButton("Отмена", null)
+                        .show();
+            }
+
+            public void onError(ApiException e) {
+                commandsBusy = false;
+                setStatus(Ui.COLOR_ERR, "Команды: " + e.getMessage());
+            }
+        });
+    }
+
+    private void askCommandArgs(final String name) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int hp = Ui.dp(this, 18);
+        box.setPadding(hp, Ui.dp(this, 6), hp, 0);
+        final EditText args = Ui.edit(this, "Аргументы (необязательно)",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        args.setMinLines(2);
+        args.setMaxLines(5);
+        box.addView(args, Ui.matchWrap());
+        Ui.dialogBuilder(this)
+                .setTitle("Команда /" + name)
+                .setView(box)
+                .setPositiveButton("Выполнить", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface dialog, int which) {
+                        String text = args.getText() == null ? "" : args.getText().toString().trim();
+                        runCommand(name, text);
+                    }
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void runCommand(final String name, final String text) {
+        if (commandBusy) {
+            return;
+        }
+        commandBusy = true;
+        setStatus(Ui.COLOR_MUTED, "Отправка команды /" + name + "…");
+        try {
+            JSONObject body = new JSONObject();
+            body.put("name", name);
+            body.put("text", text);
+            callApi("POST", "/api/m/session/" + ApiClient.urlEncode(sid) + "/command", body, new ApiCallback() {
+                public void onSuccess(JSONObject res) {
+                    commandBusy = false;
+                    setStatus(Ui.COLOR_OK, "Команда /" + name + " отправлена.");
+                    pollSoon(800);
+                }
+
+                public void onError(ApiException e) {
+                    commandBusy = false;
+                    setStatus(Ui.COLOR_ERR, "Команда не отправлена: " + e.getMessage());
+                }
+            });
+        } catch (Throwable t) {
+            commandBusy = false;
+            setStatus(Ui.COLOR_ERR, "Команда не отправлена: " + t.getClass().getSimpleName());
+        }
+    }
+
+    // ----------------------------------------------------------------- forms
+    private void replyForm(final String formId, JSONObject answer) {
+        if (formBusy) {
+            return;
+        }
+        formBusy = true;
+        setStatus(Ui.COLOR_MUTED, "Отправка ответа…");
+        try {
+            JSONObject body = new JSONObject();
+            body.put("form_id", formId);
+            body.put("answer", answer);
+            callApi("POST", "/api/m/session/" + ApiClient.urlEncode(sid) + "/form/reply", body, new ApiCallback() {
+                public void onSuccess(JSONObject res) {
+                    formBusy = false;
+                    savedFormValues.remove(formId);
+                    setStatus(Ui.COLOR_OK, "Ответ отправлен.");
+                    pollSoon(500);
+                }
+
+                public void onError(ApiException e) {
+                    formBusy = false;
+                    setStatus(Ui.COLOR_ERR, "Ответ не отправлен: " + e.getMessage());
+                }
+            });
+        } catch (Throwable t) {
+            formBusy = false;
+            setStatus(Ui.COLOR_ERR, "Ответ не отправлен: " + t.getClass().getSimpleName());
+        }
+    }
+
+    private void cancelForm(final String formId) {
+        if (formBusy) {
+            return;
+        }
+        formBusy = true;
+        setStatus(Ui.COLOR_MUTED, "Отмена вопроса…");
+        try {
+            JSONObject body = new JSONObject();
+            body.put("form_id", formId);
+            callApi("POST", "/api/m/session/" + ApiClient.urlEncode(sid) + "/form/cancel", body, new ApiCallback() {
+                public void onSuccess(JSONObject res) {
+                    formBusy = false;
+                    savedFormValues.remove(formId);
+                    setStatus(Ui.COLOR_OK, "Вопрос отменён.");
+                    pollSoon(500);
+                }
+
+                public void onError(ApiException e) {
+                    formBusy = false;
+                    setStatus(Ui.COLOR_ERR, "Не удалось отменить: " + e.getMessage());
+                }
+            });
+        } catch (Throwable t) {
+            formBusy = false;
+            setStatus(Ui.COLOR_ERR, "Не удалось отменить: " + t.getClass().getSimpleName());
+        }
+    }
+
+    // ---------------------------------------------------------- send/stop/perm
     private void sendPrompt() {
         if (sending) {
             return;
@@ -604,10 +910,7 @@ public class SessionActivity extends Activity {
                     sendButton.setEnabled(true);
                     input.setText("");
                     setStatus(Ui.COLOR_OK, "Отправлено. Агент отвечает…");
-                    if (resumed) {
-                        ui.removeCallbacks(poll);
-                        ui.postDelayed(poll, 1200);
-                    }
+                    pollSoon(1200);
                 }
 
                 public void onError(ApiException e) {
@@ -630,10 +933,7 @@ public class SessionActivity extends Activity {
             public void onSuccess(JSONObject res) {
                 stopButton.setEnabled(true);
                 setStatus(Ui.COLOR_MUTED, res.optBoolean("interrupted", false) ? "Выполнение остановлено." : "Агент уже не выполнялся.");
-                if (resumed) {
-                    ui.removeCallbacks(poll);
-                    ui.postDelayed(poll, 600);
-                }
+                pollSoon(600);
             }
 
             public void onError(ApiException e) {
@@ -657,11 +957,7 @@ public class SessionActivity extends Activity {
                 public void onSuccess(JSONObject res) {
                     permissionBusy = false;
                     setStatus(Ui.COLOR_OK, "once".equals(decision) ? "Разрешено один раз." : ("always".equals(decision) ? "Разрешено всегда." : "Отклонено."));
-                    lastSignature = "";
-                    if (resumed) {
-                        ui.removeCallbacks(poll);
-                        ui.postDelayed(poll, 500);
-                    }
+                    pollSoon(500);
                 }
 
                 public void onError(ApiException e) {

@@ -6,16 +6,6 @@ import html
 import time
 from datetime import datetime
 
-# Truncation limits (characters) for normal and ?full=1 modes.
-TEXT_LIMIT = 4000
-TEXT_FULL = 30000
-REASON_FULL = 8000
-TOOL_INPUT_LIMIT = 160
-TOOL_OUTPUT_LIMIT = 400
-TOOL_OUTPUT_FULL = 4000
-OTHER_LIMIT = 600
-OTHER_FULL = 4000
-
 STYLE = """
 body{font-family:sans-serif;font-size:15px;line-height:1.35;margin:6px;background:#ffffff;color:#111111}
 a{color:#0645ad}
@@ -92,6 +82,82 @@ def short_dir(path: str | None) -> str:
     if len(parts) >= 2:
         return parts[-2] + "/" + parts[-1]
     return parts[0]
+
+
+def _token_int(value) -> int:
+    try:
+        if isinstance(value, bool):
+            return 0
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _short_number(n: int) -> str:
+    if n >= 1_000_000_000:
+        value, suffix = n / 1_000_000_000.0, "B"
+    elif n >= 1_000_000:
+        value, suffix = n / 1_000_000.0, "M"
+    elif n >= 1_000:
+        value, suffix = n / 1_000.0, "K"
+    else:
+        return str(n)
+    text = (f"{value:.2f}" if suffix != "K" else f"{value:.1f}").rstrip("0").rstrip(".")
+    return text + suffix
+
+
+def _format_cost(cost: float) -> str:
+    if cost == 0:
+        return "$0"
+    if abs(cost) < 0.0001:
+        return f"${cost:.6f}"
+    return f"${cost:.4f}"
+
+
+def session_usage(session: dict) -> dict:
+    """Return cost/tokens exactly as reported by OpenCode, plus display strings."""
+    raw_cost = session.get("cost") if isinstance(session, dict) else 0
+    try:
+        cost = 0.0 if isinstance(raw_cost, bool) else float(raw_cost or 0)
+    except (TypeError, ValueError):
+        cost = 0.0
+    if cost != cost or cost in (float("inf"), float("-inf")):
+        cost = 0.0
+
+    raw_tokens = session.get("tokens") if isinstance(session, dict) else {}
+    if not isinstance(raw_tokens, dict):
+        raw_tokens = {}
+    raw_cache = raw_tokens.get("cache") if isinstance(raw_tokens.get("cache"), dict) else {}
+    tokens = {
+        "input": _token_int(raw_tokens.get("input")),
+        "output": _token_int(raw_tokens.get("output")),
+        "reasoning": _token_int(raw_tokens.get("reasoning")),
+        "cache": {
+            "read": _token_int(raw_cache.get("read")),
+            "write": _token_int(raw_cache.get("write")),
+        },
+    }
+    spaces = lambda n: format(n, ",").replace(",", " ")  # noqa: E731
+    tokens_text = (
+        f"вход {spaces(tokens['input'])} · выход {spaces(tokens['output'])}"
+        f" · размышления {spaces(tokens['reasoning'])}"
+        f" · кэш: чтение {spaces(tokens['cache']['read'])}, запись {spaces(tokens['cache']['write'])}"
+    )
+    cost_text = _format_cost(cost)
+    short = [cost_text]
+    if any((tokens["input"], tokens["output"], tokens["reasoning"],
+            tokens["cache"]["read"], tokens["cache"]["write"])):
+        short.append("вх " + _short_number(tokens["input"]))
+        short.append("вых " + _short_number(tokens["output"]))
+        if tokens["cache"]["read"]:
+            short.append("кэш " + _short_number(tokens["cache"]["read"]))
+    return {
+        "cost": cost,
+        "cost_text": cost_text,
+        "tokens": tokens,
+        "tokens_text": tokens_text,
+        "usage_short": " · ".join(short),
+    }
 
 
 def page(title: str, body: str, *, refresh_url: str | None = None, refresh_secs: int = 5) -> str:
@@ -202,6 +268,9 @@ def render_home(sessions: list[dict], active: set[str], csrf: str, *, query: str
             meta.append(esc(directory))
         if updated:
             meta.append(esc(ago(updated, now)))
+        usage = session_usage(s)
+        if usage["usage_short"]:
+            meta.append(esc(usage["usage_short"]))
         parts.append(
             '<div class="item">'
             f'<a href="/s/{esc(sid)}"><b>{esc(title)}</b></a><br>'
@@ -282,23 +351,25 @@ def _hdr_time(m: dict, now: float | None) -> str:
 
 
 def render_message(m: dict, *, full: bool = False, now: float | None = None) -> tuple[str, bool]:
-    """Render one session message. Returns (html, was_truncated)."""
+    """Render one session message in full. `full` only controls reasoning visibility.
+
+    Returns (html, was_truncated); was_truncated is kept for compatibility and is
+    always False because messages are never partially clipped anymore.
+    """
     if not isinstance(m, dict):
         return "", False
     mtype = m.get("type") or ""
     tstr = _hdr_time(m, now)
-    truncated = False
 
     if mtype == "user":
-        text, cut = clip(m.get("text") or "", TEXT_FULL if full else TEXT_LIMIT)
-        truncated |= cut
+        text = m.get("text") or ""
         files = m.get("files") or []
         extra = f'<div class="small">вложений: {len(files)}</div>' if files else ""
         return (
             '<div class="msg user">'
             f'<div class="hdr">Вы · {esc(tstr)}</div>'
             f'<pre>{esc(text)}</pre>{extra}</div>'
-        ), truncated
+        ), False
 
     if mtype == "assistant":
         model = (m.get("model") or {}).get("id") if isinstance(m.get("model"), dict) else ""
@@ -310,8 +381,7 @@ def render_message(m: dict, *, full: bool = False, now: float | None = None) -> 
                 continue
             ctype = c.get("type")
             if ctype == "text":
-                text, cut = clip(c.get("text") or "", TEXT_FULL if full else TEXT_LIMIT)
-                truncated |= cut
+                text = c.get("text") or ""
                 if text.strip():
                     out.append(f'<pre>{esc(text)}</pre>')
             elif ctype == "reasoning":
@@ -319,8 +389,6 @@ def render_message(m: dict, *, full: bool = False, now: float | None = None) -> 
                 if not text.strip():
                     continue
                 if full:
-                    text, cut = clip(text, REASON_FULL)
-                    truncated |= cut
                     out.append(f'<pre class="small">{esc(text)}</pre>')
                 else:
                     out.append(f'<div class="small">[размышления: {len(text)} симв.]</div>')
@@ -328,30 +396,25 @@ def render_message(m: dict, *, full: bool = False, now: float | None = None) -> 
                 name = c.get("name") or "tool"
                 state = c.get("state") if isinstance(c.get("state"), dict) else {}
                 status = state.get("status") or "?"
-                hint, _ = clip(_tool_input_hint(state.get("input")), TOOL_INPUT_LIMIT)
+                hint = _tool_input_hint(state.get("input"))
                 cls = "err" if status == "error" else "tool"
                 out.append(f'<div class="{cls}"><b>{esc(name)}</b> [{esc(status)}] {esc(hint)}')
                 if status == "error":
                     err_text = _error_text(state.get("error")) if state.get("error") else ""
                     if err_text:
-                        out.append(f'<pre class="small err">{esc(err_text[:500])}</pre>')
+                        out.append(f'<pre class="small err">{esc(err_text)}</pre>')
                 output = _tool_output(state)
                 if output:
-                    output, cut = clip(output, TOOL_OUTPUT_FULL if full else TOOL_OUTPUT_LIMIT)
-                    truncated |= cut
                     out.append(f'<pre class="small">{esc(output)}</pre>')
                 out.append('</div>')
         if m.get("error"):
-            out.append(f'<div class="err">Ошибка: {esc(_error_text(m.get("error"))[:800])}</div>')
+            out.append(f'<div class="err">Ошибка: {esc(_error_text(m.get("error")))}</div>')
         out.append('</div>')
-        return "".join(out), truncated
+        return "".join(out), False
 
     if mtype == "shell":
-        cmd, cut = clip(m.get("command") or "", 300 if not full else 2000)
-        truncated |= cut
+        cmd = m.get("command") or ""
         output = ((m.get("output") or {}).get("output") if isinstance(m.get("output"), dict) else "") or ""
-        output, cut = clip(output, TOOL_OUTPUT_FULL if full else TOOL_OUTPUT_LIMIT)
-        truncated |= cut
         status = m.get("status") or ""
         return (
             '<div class="msg other">'
@@ -359,13 +422,13 @@ def render_message(m: dict, *, full: bool = False, now: float | None = None) -> 
             f'<pre class="small">$ {esc(cmd)}</pre>'
             + (f'<pre class="small">{esc(output)}</pre>' if output else "")
             + '</div>'
-        ), truncated
+        ), False
 
     if mtype == "idle":
         if m.get("error"):
             return (
                 '<div class="msg other"><div class="hdr">Агент остановлен · '
-                f'{esc(tstr)}</div><div class="err">{esc(_error_text(m.get("error"))[:800])}</div></div>'
+                f'{esc(tstr)}</div><div class="err">{esc(_error_text(m.get("error")))}</div></div>'
             ), False
         return "", False
 
@@ -373,12 +436,11 @@ def render_message(m: dict, *, full: bool = False, now: float | None = None) -> 
         text = m.get("text") or m.get("description") or ""
         if not str(text).strip():
             return "", False
-        text, cut = clip(text, OTHER_FULL if full else OTHER_LIMIT)
         return (
             '<div class="msg other">'
             f'<div class="hdr">{esc(mtype)} · {esc(tstr)}</div>'
             f'<pre class="small">{esc(text)}</pre></div>'
-        ), cut
+        ), False
 
     if mtype in ("agent-switched", "model-switched", "location-switched"):
         return "", False
@@ -386,12 +448,11 @@ def render_message(m: dict, *, full: bool = False, now: float | None = None) -> 
     # Unknown type: show whatever text-like field exists.
     text = m.get("text") or m.get("description") or ""
     if isinstance(text, str) and text.strip():
-        text, cut = clip(text, OTHER_FULL if full else OTHER_LIMIT)
         return (
             '<div class="msg other">'
             f'<div class="hdr">{esc(mtype or "сообщение")} · {esc(tstr)}</div>'
             f'<pre class="small">{esc(text)}</pre></div>'
-        ), cut
+        ), False
     return "", False
 
 
@@ -450,16 +511,16 @@ def render_session(session: dict, messages: list[dict], active: bool, permission
 
     if full and live:
         toggle_url = f"/s/{sid}?live=1"
-        toggle_label = "Автообновление: вкл (полный текст)"
+        toggle_label = "Скрыть размышления"
     elif full:
         toggle_url = f"/s/{sid}"
-        toggle_label = "Сократить текст"
+        toggle_label = "Скрыть размышления"
     elif live:
         toggle_url = f"/s/{sid}?full=1&live=1"
-        toggle_label = "Показать полностью"
+        toggle_label = "Показать размышления"
     else:
         toggle_url = f"/s/{sid}?full=1"
-        toggle_label = "Показать полностью"
+        toggle_label = "Показать размышления"
 
     refresh_url = None
     if live:
@@ -478,6 +539,10 @@ def render_session(session: dict, messages: list[dict], active: bool, permission
     if updated:
         meta.append(esc(ago(updated, now)))
     parts.append(f'<div class="small">{" · ".join(meta)}</div>')
+    usage = session_usage(session)
+    parts.append(
+        f'<div class="small">Расход: {esc(usage["cost_text"])} · {esc(usage["tokens_text"])}</div>'
+    )
 
     links = [
         f'<a href="/s/{esc(sid)}">Обновить</a>',
@@ -499,16 +564,12 @@ def render_session(session: dict, messages: list[dict], active: bool, permission
     if not messages:
         parts.append('<p class="small">Сообщений пока нет.</p>')
 
-    any_truncated = False
     rendered = []
     for m in messages:
-        html_part, cut = render_message(m, full=full, now=now)
-        any_truncated |= cut
+        html_part, _cut = render_message(m, full=full, now=now)
         if html_part:
             rendered.append(html_part)
     parts.extend(rendered)
-    if any_truncated and not full:
-        parts.append(f'<p class="small"><a href="/s/{esc(sid)}?full=1">Показать сообщения полностью</a></p>')
 
     # Send form
     parts.append(
@@ -529,12 +590,16 @@ def render_session(session: dict, messages: list[dict], active: bool, permission
     parts.append('</div>')
 
     body = "".join(parts)
-    return page(f"{title} — OpenCode Pocket", body, refresh_url=refresh_url, refresh_secs=5), any_truncated
+    return page(f"{title} — OpenCode Pocket", body, refresh_url=refresh_url, refresh_secs=5), False
 
 
 # ------------------------------------------------------------ mobile JSON items
 def mobile_items(messages: list[dict], *, full: bool = False, now: float | None = None) -> list[dict]:
-    """Flatten OpenCode messages into small display-ready text items for the APK."""
+    """Flatten OpenCode messages into full display-ready text items for the APK.
+
+    Messages are never clipped: the APK collapses tool/synthetic blocks by tap.
+    `full` only controls whether reasoning blocks are included.
+    """
     now = now if now is not None else time.time()
     items: list[dict] = []
 
@@ -551,7 +616,7 @@ def mobile_items(messages: list[dict], *, full: bool = False, now: float | None 
         mid = str(m.get("id") or f"m{mi}")
         tstr = _hdr_time(m, now)
         if mtype == "user":
-            text, _ = clip(m.get("text") or "", TEXT_FULL if full else TEXT_LIMIT)
+            text = m.get("text") or ""
             files = m.get("files") or []
             if files:
                 text += f"\n[вложений: {len(files)}]"
@@ -563,7 +628,7 @@ def mobile_items(messages: list[dict], *, full: bool = False, now: float | None 
                 ctype = c.get("type")
                 cid = str(c.get("id") or ci)
                 if ctype == "text":
-                    text, _ = clip(c.get("text") or "", TEXT_FULL if full else TEXT_LIMIT)
+                    text = c.get("text") or ""
                     if text.strip():
                         add("assistant", "Агент", tstr, text, item_id=f"a:{mid}:text:{cid}")
                 elif ctype == "reasoning":
@@ -571,7 +636,6 @@ def mobile_items(messages: list[dict], *, full: bool = False, now: float | None 
                     if not text.strip():
                         continue
                     if full:
-                        text, _ = clip(text, REASON_FULL)
                         add("info", "Размышления", tstr, text, item_id=f"a:{mid}:reason:{cid}")
                 elif ctype == "tool":
                     name = c.get("name") or "tool"
@@ -583,34 +647,30 @@ def mobile_items(messages: list[dict], *, full: bool = False, now: float | None 
                         chunks.append(hint)
                     output = _tool_output(state)
                     if output:
-                        output, _ = clip(output, TOOL_OUTPUT_FULL if full else TOOL_OUTPUT_LIMIT)
                         chunks.append(output)
                     if status == "error" and state.get("error"):
-                        chunks.append("Ошибка: " + _error_text(state.get("error"))[:500])
+                        chunks.append("Ошибка: " + _error_text(state.get("error")))
                     add("tool", "Инструмент: " + name, tstr, "\n".join(chunks), status=status,
                         item_id=f"a:{mid}:tool:{cid}")
             if m.get("error"):
-                add("error", "Ошибка", tstr, _error_text(m.get("error"))[:800], item_id=f"a:{mid}:error")
+                add("error", "Ошибка", tstr, _error_text(m.get("error")), item_id=f"a:{mid}:error")
         elif mtype == "shell":
-            cmd, _ = clip(m.get("command") or "", 300 if not full else 2000)
+            cmd = m.get("command") or ""
             output = ((m.get("output") or {}).get("output") if isinstance(m.get("output"), dict) else "") or ""
-            output, _ = clip(output, TOOL_OUTPUT_FULL if full else TOOL_OUTPUT_LIMIT)
             text = ("$ " + cmd + ("\n" + output if output else "")).strip()
             add("tool", "Команда", tstr, text, status=m.get("status") or "", item_id=f"sh:{mid}")
         elif mtype == "idle":
             if m.get("error"):
-                add("error", "Ошибка", tstr, _error_text(m.get("error"))[:800], item_id=f"idle:{mid}:error")
+                add("error", "Ошибка", tstr, _error_text(m.get("error")), item_id=f"idle:{mid}:error")
         elif mtype in ("system", "synthetic", "skill", "compaction"):
             text = m.get("text") or m.get("description") or ""
             if str(text).strip():
-                text, _ = clip(text, OTHER_FULL if full else OTHER_LIMIT)
                 add("info", mtype, tstr, text, item_id=f"i:{mid}")
         elif mtype in ("agent-switched", "model-switched", "location-switched"):
             continue
         else:
             text = m.get("text") or m.get("description") or ""
             if isinstance(text, str) and text.strip():
-                text, _ = clip(text, OTHER_FULL if full else OTHER_LIMIT)
                 add("info", mtype or "сообщение", tstr, text, item_id=f"o:{mid}")
     return items
 
