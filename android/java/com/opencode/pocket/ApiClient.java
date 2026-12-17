@@ -20,8 +20,11 @@ import org.json.JSONObject;
 /** Minimal JSON client for the Pocket mobile API (java.net + org.json only). */
 final class ApiClient {
     private static final Charset UTF8 = Charset.forName("UTF-8");
-    private static final int CONNECT_TIMEOUT_MS = 15000;
-    private static final int READ_TIMEOUT_MS = 30000;
+    private static final int CONNECT_TIMEOUT_MS = 20000;
+    private static final int READ_TIMEOUT_MS = 60000;
+    /** GET-запросы повторяем при обрыве/таймауте: мобильная сеть и туннель бывают нестабильны. */
+    private static final int GET_ATTEMPTS = 3;
+    private static final long RETRY_DELAY_MS = 900;
 
     private ApiClient() {}
 
@@ -34,6 +37,38 @@ final class ApiClient {
     }
 
     static JSONObject request(String method, String baseUrl, String token, String path, JSONObject body) throws ApiException {
+        // POST (отправка сообщения, разрешение, вход) не повторяем автоматически,
+        // чтобы не продублировать действие; GET безопасно повторить.
+        int attempts = "GET".equals(method) ? GET_ATTEMPTS : 1;
+        ApiException last = null;
+        for (int attempt = 0; attempt < attempts; attempt++) {
+            try {
+                return requestOnce(method, baseUrl, token, path, body);
+            } catch (ApiException e) {
+                last = e;
+                if (attempt >= attempts - 1 || !isRetryable(method, e)) {
+                    throw e;
+                }
+                try {
+                    Thread.sleep(RETRY_DELAY_MS * (attempt + 1));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+            }
+        }
+        throw last;
+    }
+
+    private static boolean isRetryable(String method, ApiException e) {
+        if (!"GET".equals(method)) {
+            return false;
+        }
+        // status == 0 — таймаут/обрыв/DNS; 502/503/504 — временная недоступность Pocket/OpenCode.
+        return e.status == 0 || e.status == 502 || e.status == 503 || e.status == 504;
+    }
+
+    private static JSONObject requestOnce(String method, String baseUrl, String token, String path, JSONObject body) throws ApiException {
         HttpURLConnection conn = null;
         try {
             URL url = new URL(baseUrl + path);
@@ -42,8 +77,10 @@ final class ApiClient {
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(READ_TIMEOUT_MS);
             conn.setUseCaches(false);
+            // Не переиспользуем «залипшее» keep-alive соединение через мобильную сеть/Cloudflare.
+            conn.setRequestProperty("Connection", "close");
             conn.setRequestProperty("Accept", "application/json");
-            conn.setRequestProperty("User-Agent", "OpenCodePocket-Android/1.0");
+            conn.setRequestProperty("User-Agent", "OpenCodePocket-Android/1.1");
             if (token != null && token.length() > 0) {
                 conn.setRequestProperty("Authorization", "Bearer " + token);
             }

@@ -10,6 +10,7 @@ import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 from . import config
 
@@ -105,6 +106,8 @@ class OpenCodeClient:
                     pass
                 raise OCError(exc.code, message[:300] or f"HTTP {exc.code}") from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+                    raise OCError(0, "OpenCode не ответил вовремя. Повторите через пару секунд.") from exc
                 raise OCError(0, f"OpenCode недоступен: {exc}") from exc
         raise OCError(401, "Не удалось авторизоваться в OpenCode")
 
@@ -138,6 +141,21 @@ class OpenCodeClient:
         data = list((resp or {}).get("data") or [])
         data.reverse()  # newest-first from API -> chronological for display
         return data
+
+    def session_snapshot(self, sid: str, limit: int = 12) -> tuple[dict, list[dict], set[str], list[dict]]:
+        """Fetch everything the APK session screen needs in parallel.
+
+        Four sequential HTTP calls could add up to four timeouts when the
+        OpenCode service is busy; running them concurrently bounds the wait by
+        one request timeout and avoids false "server did not answer" errors.
+        """
+        self._get_password()  # discover once before spawning worker threads
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_session = pool.submit(self.get_session, sid)
+            f_messages = pool.submit(self.get_messages, sid, limit)
+            f_active = pool.submit(self.active_ids)
+            f_permissions = pool.submit(self.list_permissions, sid)
+            return f_session.result(), f_messages.result(), f_active.result(), f_permissions.result()
 
     def create_session(self, directory: str, title: str | None = None) -> dict:
         body: dict = {"location": {"directory": directory}}

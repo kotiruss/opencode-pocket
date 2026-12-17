@@ -36,6 +36,7 @@ public class SessionsActivity extends Activity {
     private boolean resumed = false;
     private boolean loading = false;
     private boolean busyCreate = false;
+    private boolean hasLoadedOnce = false;
 
     private final Runnable autoRefresh = new Runnable() {
         public void run() {
@@ -202,11 +203,19 @@ public class SessionsActivity extends Activity {
     }
 
     private void scheduleRefresh() {
+        scheduleRefresh(REFRESH_MS);
+    }
+
+    private void scheduleRefresh(long delayMs) {
         if (!resumed) {
             return;
         }
         ui.removeCallbacks(autoRefresh);
-        ui.postDelayed(autoRefresh, REFRESH_MS);
+        ui.postDelayed(autoRefresh, delayMs);
+    }
+
+    private static boolean isTransient(int status) {
+        return status == 0 || status == 502 || status == 503 || status == 504;
     }
 
     private void handleUnauthorized() {
@@ -282,6 +291,7 @@ public class SessionsActivity extends Activity {
                             }
                             loading = false;
                             refreshButton.setEnabled(true);
+                            hasLoadedOnce = true;
                             items.clear();
                             items.addAll(parsed);
                             adapter.notifyDataSetChanged();
@@ -306,9 +316,17 @@ public class SessionsActivity extends Activity {
                                 handleUnauthorized();
                                 return;
                             }
-                            statusView.setTextColor(Ui.COLOR_ERR);
-                            statusView.setText("Ошибка: " + e.getMessage());
-                            scheduleRefresh();
+                            if (hasLoadedOnce && isTransient(e.status)) {
+                                // Не пугаем красной ошибкой из-за короткого сбоя сети/туннеля:
+                                // список остаётся на экране, повторим запрос через несколько секунд.
+                                statusView.setTextColor(Ui.COLOR_WARN);
+                                statusView.setText("Нет связи. Повторяю…");
+                                scheduleRefresh(5000);
+                            } else {
+                                statusView.setTextColor(Ui.COLOR_ERR);
+                                statusView.setText("Ошибка: " + e.getMessage());
+                                scheduleRefresh();
+                            }
                         }
                     });
                 }

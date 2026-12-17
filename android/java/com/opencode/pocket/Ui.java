@@ -18,6 +18,7 @@ final class Ui {
     static final int COLOR_WARN_BG = 0xFFFFF8E6;
     static final int COLOR_WARN_BORDER = 0xFFCC8800;
     static final int COLOR_ERR = 0xFFAA0000;
+    static final int COLOR_WARN = 0xFFB36B00;
     static final int COLOR_OK = 0xFF006600;
     static final int COLOR_LINE = 0xFFDDDDDD;
 

@@ -280,10 +280,21 @@ public class SessionActivity extends Activity {
                     load(false);
                     return;
                 }
-                setStatus(Ui.COLOR_ERR, "Ошибка: " + e.getMessage());
-                if (resumed) {
-                    ui.removeCallbacks(poll);
-                    ui.postDelayed(poll, 8000);
+                boolean transientError = e.status == 0 || e.status == 502 || e.status == 503 || e.status == 504;
+                if (transientError && content.getChildCount() > 0) {
+                    // Уже показанные сообщения не сбрасываем и не пугаем красной ошибкой
+                    // из-за короткого обрыва связи — просто повторяем запрос.
+                    setStatus(Ui.COLOR_WARN, "Нет связи. Повторяю…");
+                    if (resumed) {
+                        ui.removeCallbacks(poll);
+                        ui.postDelayed(poll, 4000);
+                    }
+                } else {
+                    setStatus(Ui.COLOR_ERR, "Ошибка: " + e.getMessage());
+                    if (resumed) {
+                        ui.removeCallbacks(poll);
+                        ui.postDelayed(poll, transientError ? 5000 : 8000);
+                    }
                 }
             }
         });

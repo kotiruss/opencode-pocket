@@ -13,7 +13,7 @@ from unittest import mock
 
 from pocket import autostart, plugin, render, tui
 from pocket.auth import Auth, hash_password, verify_password, generate_password, parse_cookie
-from pocket.oc import OCError
+from pocket.oc import OCError, OpenCodeClient
 from pocket.store import Store
 from pocket.web import PocketServer
 
@@ -610,6 +610,42 @@ class WebTests(unittest.TestCase):
         self.assertEqual(location, "/login")
         status, _, _, location = self.req("GET", "/", cookie=cookie)
         self.assertEqual(status, 303)
+
+
+class OpenCodeClientTests(unittest.TestCase):
+    def test_session_snapshot_collects_all_parts(self):
+        class FakeClient(OpenCodeClient):
+            def __init__(self):
+                super().__init__("http://127.0.0.1:1", timeout=0.01)
+
+            def _get_password(self, refresh=False):
+                return "x"
+
+            def get_session(self, sid):
+                return {"id": sid, "title": "T"}
+
+            def get_messages(self, sid, limit=12):
+                return [{"id": "m1"}][:limit]
+
+            def active_ids(self):
+                return {"ses_1"}
+
+            def list_permissions(self, sid):
+                return [{"id": "p1"}]
+
+        sess, messages, active, perms = FakeClient().session_snapshot("ses_1", limit=5)
+        self.assertEqual(sess["id"], "ses_1")
+        self.assertEqual(messages, [{"id": "m1"}])
+        self.assertIn("ses_1", active)
+        self.assertEqual(perms[0]["id"], "p1")
+
+    def test_timeout_error_is_friendly(self):
+        client = OpenCodeClient("http://127.0.0.1:1", timeout=0.01)
+        with mock.patch.object(client, "_get_password", return_value="x"), \
+                mock.patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+            with self.assertRaises(OCError) as ctx:
+                client.list_sessions()
+        self.assertIn("не ответил вовремя", ctx.exception.message)
 
 
 class TuiTests(unittest.TestCase):

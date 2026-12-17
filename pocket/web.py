@@ -550,10 +550,15 @@ class PocketHandler(BaseHTTPRequestHandler):
                     return
                 if action is None and method == "GET":
                     full = param("full") == "1"
-                    sess = oc.get_session(sid)
-                    messages = oc.get_messages(sid, limit=MSG_LIMIT)
-                    active = sid in oc.active_ids()
-                    perms_raw = oc.list_permissions(sid)
+                    snapshot = getattr(oc, "session_snapshot", None)
+                    if callable(snapshot):
+                        sess, messages, active_ids, perms_raw = snapshot(sid, limit=MSG_LIMIT)
+                        active = sid in active_ids
+                    else:
+                        sess = oc.get_session(sid)
+                        messages = oc.get_messages(sid, limit=MSG_LIMIT)
+                        active = sid in oc.active_ids()
+                        perms_raw = oc.list_permissions(sid)
                     _cls, label = render._status_label(sess, {sid} if active else set())
                     directory = (sess.get("location") or {}).get("directory") or ""
                     updated = (sess.get("time") or {}).get("updated") or 0
