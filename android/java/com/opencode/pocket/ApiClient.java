@@ -187,12 +187,16 @@ final class ApiClient {
     static void download(String baseUrl, String token, String path, File dest, DownloadProgress progress) throws ApiException {
         ApiException last = null;
         for (int attempt = 0; attempt < 2; attempt++) {
+            Log.i(TAG, "GET " + path + " download attempt " + (attempt + 1));
             try {
                 downloadOnce(baseUrl, token, path, dest, progress);
                 return;
             } catch (ApiException e) {
                 last = e;
-                if (attempt >= 1 || !isRetryable("GET", e)) {
+                boolean retry = attempt < 1 && isRetryable("GET", e);
+                Log.w(TAG, "GET " + path + " download attempt " + (attempt + 1) + " failed: HTTP "
+                        + e.status + " " + e.getMessage() + (retry ? " (retrying)" : ""));
+                if (!retry) {
                     throw e;
                 }
                 try {
@@ -209,6 +213,8 @@ final class ApiClient {
     private static void downloadOnce(String baseUrl, String token, String path, File dest, DownloadProgress progress) throws ApiException {
         HttpURLConnection conn = null;
         FileOutputStream out = null;
+        long read = 0;
+        long total = 0;
         try {
             conn = openConnection("GET", baseUrl, token, path, "application/vnd.android.package-archive");
             int status = conn.getResponseCode();
@@ -224,11 +230,11 @@ final class ApiClient {
                 }
                 throw new ApiException(status, message);
             }
-            long total = conn.getContentLengthLong();
+            total = conn.getContentLengthLong();
+            Log.i(TAG, "GET " + path + " download -> " + status + " (" + total + " bytes)");
             InputStream in = conn.getInputStream();
             out = new FileOutputStream(dest);
             byte[] buf = new byte[8192];
-            long read = 0;
             int n;
             while ((n = in.read(buf)) != -1) {
                 out.write(buf, 0, n);
@@ -245,6 +251,7 @@ final class ApiClient {
                 in.close();
             } catch (Throwable ignored) {
             }
+            Log.i(TAG, "GET " + path + " downloaded " + read + " bytes");
             if (progress != null) {
                 try {
                     progress.onProgress(read, total > 0 ? total : read);
@@ -254,16 +261,21 @@ final class ApiClient {
         } catch (ApiException e) {
             throw e;
         } catch (UnknownHostException e) {
+            Log.w(TAG, "GET " + path + " download failed after " + read + "/" + total + " bytes: " + e);
             throw new ApiException(0, "Сервер не найден (нет DNS или интернета): " + friendlyHost(baseUrl));
         } catch (SocketTimeoutException e) {
+            Log.w(TAG, "GET " + path + " download failed after " + read + "/" + total + " bytes: " + e);
             throw new ApiException(0, "Сервер не ответил вовремя. Проверьте, что ПК включён и туннель запущен.");
         } catch (SSLException e) {
+            Log.w(TAG, "GET " + path + " download failed after " + read + "/" + total + " bytes: " + e);
             throw new ApiException(0, "Ошибка защищённого соединения (TLS): " + e.getClass().getSimpleName()
                     + ". Возможно, Android слишком старый для этого шифрования.");
         } catch (IOException e) {
+            Log.w(TAG, "GET " + path + " download failed after " + read + "/" + total + " bytes: " + e);
             throw new ApiException(0, "Нет связи с сервером: " + e.getClass().getSimpleName()
                     + (e.getMessage() == null ? "" : " (" + e.getMessage() + ")"));
         } catch (Throwable e) {
+            Log.w(TAG, "GET " + path + " download failed after " + read + "/" + total + " bytes: " + e);
             throw new ApiException(0, "Ошибка загрузки: " + e.getClass().getSimpleName()
                     + (e.getMessage() == null ? "" : " (" + e.getMessage() + ")"));
         } finally {

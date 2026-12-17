@@ -1002,6 +1002,21 @@ class WebTests(unittest.TestCase):
             self.assertEqual(content_type, "application/vnd.android.package-archive")
             self.assertIn("opencode-pocket-0.3.2.apk", disposition)
 
+        # Large binary responses must arrive complete and without a close-race truncation.
+        big_apk = bytes(range(256)) * 300
+        with mock.patch.object(updater, "fetch_latest_release", return_value=release), \
+                mock.patch.object(updater, "download_apk", return_value=big_apk):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+            conn.request("GET", "/api/m/app/download", headers={"Authorization": "Bearer " + api_token})
+            resp = conn.getresponse()
+            raw = resp.read()
+            length_header = resp.getheader("Content-Length")
+            conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(int(length_header), len(big_apk))
+            self.assertEqual(len(raw), len(big_apk))
+            self.assertEqual(raw, big_apk)
+
         with mock.patch.object(updater, "fetch_latest_release", side_effect=updater.UpdateError("нет связи с GitHub")):
             st, data = self.api("GET", "/api/m/app/update", token=api_token)
             self.assertEqual(st, 502)

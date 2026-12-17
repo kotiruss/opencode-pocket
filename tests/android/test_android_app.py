@@ -338,6 +338,91 @@ def test_update_check_finds_new_version(app):
     app.wait_gone("Обновление приложения")
 
 
+def _mock_count(app, path):
+    return sum(1 for _method, req_path, _extra in app.mock.requests if req_path == path)
+
+
+def _sessions_log(app):
+    return app.shell(["logcat", "-d", "-s", "PocketSessions:V"])
+
+
+def test_update_check_retries_after_failure(app):
+    """A failed manual update check shows a 5 s countdown and retries by itself."""
+    app.login()
+    time.sleep(2.0)  # let the automatic startup check finish
+    # ApiClient repeats GET requests 3 times on 5xx, so exhaust all 3 before the UI-level retry.
+    app.mock.update_fail_remaining = 3
+    log.info("mock update check failures armed (3 failures, one manual check)")
+    app.tap_text("Обновить APK")
+    app.wait_text_contains("Не удалось проверить обновления", timeout=15)
+    app.wait_text_contains("Повторная попытка через", timeout=10)
+    assert app.has_button("Отменить"), "cancel button must be visible during the 5 s countdown"
+    app.shot("12_update_retry_countdown")
+    app.wait_text(f"Установлена последняя версия: {app.mock.installed_version}", timeout=20)
+    logs = _sessions_log(app)
+    assert "update retry scheduled (stage=check, attempt=1, delayMs=5000)" in logs
+    assert "update retry started (stage=check, attempt=1)" in logs
+    assert "update retry succeeded (stage=check, attempts=1)" in logs
+    assert _mock_count(app, "/api/m/app/update") >= 3
+    app.wait_text("Обновить APK")
+    app.shot("12_update_retry_succeeded")
+
+
+def test_update_check_retry_can_be_cancelled(app):
+    """Cancelling during the 5 s countdown stops all further retries."""
+    app.login()
+    time.sleep(2.0)
+    app.mock.update_fail_remaining = -1
+    log.info("mock update check failures armed (infinite)")
+    app.tap_text("Обновить APK")
+    app.wait_text_contains("Повторная попытка через", timeout=15)
+    assert app.has_button("Отменить"), "cancel button must be visible during the 5 s countdown"
+    app.tap_button("Отменить")
+    app.wait_text("Попытки обновления отменены", timeout=5)
+    app.wait_gone_contains("Повторная попытка через", timeout=5)
+    logs = _sessions_log(app)
+    assert "update retry cancelled (stage=check, remainingSec=" in logs
+    assert "reason=user" in logs
+    assert app.d(text="Обновить APK").exists
+    count_after_cancel = _mock_count(app, "/api/m/app/update")
+    time.sleep(6.0)
+    assert _mock_count(app, "/api/m/app/update") == count_after_cancel, \
+        "cancelled update retry must not run again"
+    app.shot("12_update_retry_cancelled")
+
+
+def test_update_download_retries_and_can_be_cancelled(app):
+    """A failed APK download retries every 5 s until cancelled."""
+    app.login()
+    time.sleep(2.0)
+    app.mock.latest_version = "9.9.9"
+    log.info("mock latest_version switched to 9.9.9 (download has no APK and fails)")
+    app.tap_text("Обновить APK")
+    app.wait_text_contains("Доступна версия 9.9.9", timeout=25)
+    app.tap_button("Обновить")
+    app.wait_text_contains("Не удалось скачать обновление", timeout=25)
+    app.wait_text_contains("Повторная попытка через", timeout=10)
+    assert app.has_button("Отменить"), "cancel button must be visible during the 5 s countdown"
+    app.shot("12_update_download_retry_countdown")
+    app.wait_until(lambda: _mock_count(app, "/api/m/app/download") >= 2, timeout=15,
+                   what="automatic retry of the APK download")
+    app.wait_text_contains("Повторная попытка через", timeout=10)
+    logs = _sessions_log(app)
+    assert "update retry scheduled (stage=download, attempt=1, delayMs=5000)" in logs
+    assert "update retry started (stage=download, attempt=1)" in logs
+    app.tap_button("Отменить")
+    app.wait_text("Попытки обновления отменены", timeout=5)
+    app.wait_gone_contains("Повторная попытка через", timeout=5)
+    logs = _sessions_log(app)
+    assert "update retry cancelled (stage=download, remainingSec=" in logs
+    assert "reason=user" in logs
+    downloads_after_cancel = _mock_count(app, "/api/m/app/download")
+    time.sleep(6.0)
+    assert _mock_count(app, "/api/m/app/download") == downloads_after_cancel, \
+        "cancelled download retry must not run again"
+    app.shot("12_update_download_retry_cancelled")
+
+
 def test_open_session_and_create(app):
     app.login()
 

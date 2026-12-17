@@ -31,7 +31,7 @@ MAX_IMAGES = 4
 PROMPT_MAX = 20000
 IMAGE_MIMES = ("image/jpeg", "image/png", "image/gif", "image/webp")
 TOKEN = "test-token-0123456789"
-INSTALLED_VERSION = "0.3.5"
+INSTALLED_VERSION = "0.3.6"
 SID_RE = r"^[A-Za-z0-9_-]+$"
 APK_PACKAGE = "com.opencode.pocket"
 
@@ -134,6 +134,8 @@ class MockPocket:
         self.latest_version = latest_version or INSTALLED_VERSION
         self.apk_path = apk_path
         self.update_check_delay = update_check_delay
+        self.update_fail_remaining = 0  # >0: fail N checks, -1: fail forever
+        self.download_fail_remaining = 0
         self.lock = threading.Lock()
         self.sessions = initial_sessions()
         self.session_items = {}
@@ -176,6 +178,8 @@ class MockPocket:
             self.login_calls.clear()
             self.actions.clear()
             self.requests.clear()
+            self.update_fail_remaining = 0
+            self.download_fail_remaining = 0
             self._next_id = 1
         log.debug("mock state reset")
 
@@ -268,7 +272,7 @@ class MockPocket:
             "sha256": sha,
             "page_url": f"https://github.com/kotiruss/opencode-pocket/releases/tag/v{self.latest_version}",
             "download": "/api/m/app/download",
-            "server_version": "0.5.5",
+            "server_version": "0.5.6",
         }
 
     def _apk_bytes(self):
@@ -417,10 +421,20 @@ class _MockHandler(BaseHTTPRequestHandler):
         if path == "/api/m/app/update" and method == "GET":
             if self.mock.update_check_delay > 0:
                 time.sleep(self.mock.update_check_delay)
+            if self.mock.update_fail_remaining != 0:
+                if self.mock.update_fail_remaining > 0:
+                    self.mock.update_fail_remaining -= 1
+                self._error(503, "mock update check failure")
+                return
             self._send(200, self.mock.update_info())
             return
 
         if path == "/api/m/app/download" and method == "GET":
+            if self.mock.download_fail_remaining != 0:
+                if self.mock.download_fail_remaining > 0:
+                    self.mock.download_fail_remaining -= 1
+                self._error(503, "mock update download failure")
+                return
             if self.mock.latest_version == self.mock.installed_version:
                 self._error(404, "not found")
                 return

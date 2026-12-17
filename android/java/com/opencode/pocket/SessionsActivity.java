@@ -44,6 +44,14 @@ public class SessionsActivity extends Activity {
     private static final float PULSE_MAX = 1.0f;
     private static final float PULSE_STATIC = 0.75f;
     private static final long PULSE_MS = 1200L;
+    // Failed update attempts (check/download/installer) are retried after a
+    // 5 s countdown that can be cancelled by the user; retries never give up.
+    private static final long UPDATE_RETRY_DELAY_MS = 5000L;
+    private static final long UPDATE_RETRY_TICK_MS = 1000L;
+    private static final int RETRY_NONE = 0;
+    private static final int RETRY_CHECK = 1;
+    private static final int RETRY_DOWNLOAD = 2;
+    private static final int RETRY_INSTALL = 3;
 
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler();
@@ -71,6 +79,13 @@ public class SessionsActivity extends Activity {
     private boolean downloadingUpdate = false;
     private String promptedVersion = "";
     private AlertDialog downloadDialog;
+    private int updateRetryStage = RETRY_NONE;
+    private int updateRetryRemaining = 0;
+    private int updateRetryAttempt = 0;
+    private UpdateManager.Info updateRetryInfo;
+    private File updateRetryApk;
+    private String updateRetryError = "";
+    private AlertDialog updateRetryDialog;
 
     private final Runnable autoRefresh = new Runnable() {
         public void run() {
@@ -84,6 +99,25 @@ public class SessionsActivity extends Activity {
                 return;
             }
             checkForUpdate(false);
+        }
+    };
+
+    private final Runnable updateRetryTick = new Runnable() {
+        public void run() {
+            if (updateRetryStage == RETRY_NONE) {
+                return;
+            }
+            if (isFinishing() || isDestroyed() || !resumed) {
+                cancelUpdateRetries("inactive");
+                return;
+            }
+            updateRetryRemaining--;
+            if (updateRetryRemaining > 0) {
+                refreshUpdateRetryUi();
+                ui.postDelayed(updateRetryTick, UPDATE_RETRY_TICK_MS);
+            } else {
+                launchUpdateRetry();
+            }
         }
     };
 
@@ -490,6 +524,9 @@ public class SessionsActivity extends Activity {
     protected void onPause() {
         super.onPause();
         resumed = false;
+        if (updateRetryStage != RETRY_NONE) {
+            cancelUpdateRetries("paused");
+        }
         updatePulseAnimation();
         ui.removeCallbacks(autoRefresh);
         ui.removeCallbacks(autoUpdateCheck);
@@ -498,6 +535,11 @@ public class SessionsActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        ui.removeCallbacks(updateRetryTick);
+        dismissUpdateRetryDialog();
+        updateRetryStage = RETRY_NONE;
+        updateRetryInfo = null;
+        updateRetryApk = null;
         if (pulseAnimator != null) {
             pulseAnimator.cancel();
             pulseAnimator = null;
@@ -928,6 +970,12 @@ public class SessionsActivity extends Activity {
     }
 
     private void checkForUpdate(final boolean manual) {
+        if (updateRetryStage != RETRY_NONE) {
+            if (manual) {
+                Toast.makeText(this, "Повторная попытка через " + updateRetryRemaining + " с…", Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
         if (checkingUpdate) {
             if (manual) {
                 Toast.makeText(this, "Проверка обновлений уже идёт…", Toast.LENGTH_SHORT).show();
@@ -966,6 +1014,10 @@ public class SessionsActivity extends Activity {
                                 updateButton.setEnabled(true);
                                 updateButton.setText("Обновить APK");
                             }
+                            if (updateRetryAttempt > 0) {
+                                Log.i(TAG, "update retry succeeded (stage=check, attempts=" + updateRetryAttempt + ")");
+                            }
+                            updateRetryAttempt = 0;
                             if (UpdateManager.isNewer(SessionsActivity.this, info)) {
                                 if (manual || !info.version.equals(promptedVersion)) {
                                     promptedVersion = info.version;
@@ -996,9 +1048,8 @@ public class SessionsActivity extends Activity {
                                 return;
                             }
                             String message = updateErrorMessage(e);
-                            statusView.setTextColor(Ui.COLOR_ERR);
-                            statusView.setText("Не удалось проверить обновления: " + message);
-                            Toast.makeText(SessionsActivity.this, "Не удалось проверить обновления: " + message, Toast.LENGTH_LONG).show();
+                            scheduleUpdateRetry(RETRY_CHECK, null, null,
+                                    "Не удалось проверить обновления: " + message);
                         }
                     });
                 } catch (final Throwable e) {
@@ -1014,9 +1065,8 @@ public class SessionsActivity extends Activity {
                             updateButton.setEnabled(true);
                             updateButton.setText("Обновить APK");
                             String message = "ошибка " + e.getClass().getSimpleName();
-                            statusView.setTextColor(Ui.COLOR_ERR);
-                            statusView.setText("Не удалось проверить обновления: " + message);
-                            Toast.makeText(SessionsActivity.this, "Не удалось проверить обновления: " + message, Toast.LENGTH_LONG).show();
+                            scheduleUpdateRetry(RETRY_CHECK, null, null,
+                                    "Не удалось проверить обновления: " + message);
                         }
                     });
                 }
@@ -1099,6 +1149,10 @@ public class SessionsActivity extends Activity {
                                 return;
                             }
                             updateButton.setEnabled(true);
+                            if (updateRetryAttempt > 0) {
+                                Log.i(TAG, "update retry succeeded (stage=download, attempts=" + updateRetryAttempt + ")");
+                            }
+                            updateRetryAttempt = 0;
                             installDownloaded(apk);
                         }
                     });
@@ -1115,7 +1169,8 @@ public class SessionsActivity extends Activity {
                                 handleUnauthorized();
                                 return;
                             }
-                            showUpdateError("Не удалось скачать обновление: " + updateErrorMessage(e));
+                            scheduleUpdateRetry(RETRY_DOWNLOAD, info, null,
+                                    "Не удалось скачать обновление: " + updateErrorMessage(e));
                         }
                     });
                 } catch (final Throwable e) {
@@ -1128,7 +1183,8 @@ public class SessionsActivity extends Activity {
                             }
                             updateButton.setEnabled(true);
                             String detail = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-                            showUpdateError("Не удалось скачать обновление: " + detail);
+                            scheduleUpdateRetry(RETRY_DOWNLOAD, info, null,
+                                    "Не удалось скачать обновление: " + detail);
                         }
                     });
                 }
@@ -1155,14 +1211,19 @@ public class SessionsActivity extends Activity {
             UpdateManager.openInstallPermissionSettings(this);
             return;
         }
-        Prefs.setPendingApk(this, "");
         try {
             UpdateManager.startInstaller(this, apk);
+            Prefs.setPendingApk(this, "");
+            if (updateRetryAttempt > 0) {
+                Log.i(TAG, "update retry succeeded (stage=install, attempts=" + updateRetryAttempt + ")");
+            }
+            updateRetryAttempt = 0;
             statusView.setTextColor(Ui.COLOR_MUTED);
             statusView.setText("Открыт установщик Android. Подтвердите обновление.");
         } catch (Throwable e) {
             String detail = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-            showUpdateError("Не удалось открыть установщик: " + detail);
+            scheduleUpdateRetry(RETRY_INSTALL, null, apk,
+                    "Не удалось открыть установщик: " + detail);
         }
     }
 
@@ -1180,34 +1241,190 @@ public class SessionsActivity extends Activity {
             // Пользователь ещё не разрешил установку из приложения в настройках.
             return;
         }
-        Prefs.setPendingApk(this, "");
         if (!UpdateManager.isNewerApk(this, apk)) {
+            Prefs.setPendingApk(this, "");
             apk.delete();
             return;
         }
         try {
             UpdateManager.startInstaller(this, apk);
+            Prefs.setPendingApk(this, "");
+            updateRetryAttempt = 0;
             statusView.setTextColor(Ui.COLOR_MUTED);
             statusView.setText("Открыт установщик Android. Подтвердите обновление.");
         } catch (Throwable e) {
             String detail = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-            showUpdateError("Не удалось открыть установщик: " + detail);
+            scheduleUpdateRetry(RETRY_INSTALL, null, apk,
+                    "Не удалось открыть установщик: " + detail);
         }
     }
 
-    private void showUpdateError(String message) {
+    // ---------------------------------------------- automatic update retries
+    private static String updateRetryStageName(int stage) {
+        switch (stage) {
+            case RETRY_CHECK:
+                return "check";
+            case RETRY_DOWNLOAD:
+                return "download";
+            case RETRY_INSTALL:
+                return "install";
+            default:
+                return "none";
+        }
+    }
+
+    private String updateRetryDialogMessage() {
+        return updateRetryError + "\n\nПовторная попытка через " + updateRetryRemaining + " с…";
+    }
+
+    private String updateRetryStatusText() {
+        return updateRetryError + " Повтор через " + updateRetryRemaining + " с…";
+    }
+
+    private void refreshUpdateRetryUi() {
+        if (statusView != null) {
+            statusView.setTextColor(Ui.COLOR_ERR);
+            statusView.setText(updateRetryStatusText());
+        }
+        if (updateRetryDialog != null) {
+            try {
+                updateRetryDialog.setMessage(updateRetryDialogMessage());
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void showUpdateRetryDialog() {
+        dismissUpdateRetryDialog();
+        AlertDialog.Builder builder = Ui.dialogBuilder(this)
+                .setTitle("Обновление приложения")
+                .setMessage(updateRetryDialogMessage())
+                .setPositiveButton("Повторить сейчас", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface dialog, int which) {
+                        launchUpdateRetry();
+                    }
+                })
+                .setNegativeButton("Отменить", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface dialog, int which) {
+                        cancelUpdateRetries("user");
+                    }
+                })
+                .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                    public void onCancel(DialogInterface dialog) {
+                        cancelUpdateRetries("user");
+                    }
+                });
+        AlertDialog dialog = builder.create();
+        dialog.setCanceledOnTouchOutside(false);
+        updateRetryDialog = dialog;
+        try {
+            dialog.show();
+        } catch (Throwable ignored) {
+            updateRetryDialog = null;
+        }
+    }
+
+    private void dismissUpdateRetryDialog() {
+        AlertDialog dialog = updateRetryDialog;
+        updateRetryDialog = null;
+        try {
+            if (dialog != null && dialog.isShowing()) {
+                dialog.dismiss();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void scheduleUpdateRetry(int stage, UpdateManager.Info info, File apk, String message) {
+        if (isFinishing() || isDestroyed() || !resumed) {
+            Log.i(TAG, "update retry not scheduled (inactive): " + message);
+            return;
+        }
+        ui.removeCallbacks(updateRetryTick);
+        dismissUpdateRetryDialog();
+        updateRetryStage = stage;
+        updateRetryInfo = info;
+        updateRetryApk = apk;
+        updateRetryError = message == null ? "Не удалось выполнить обновление." : message;
+        updateRetryAttempt++;
+        updateRetryRemaining = (int) (UPDATE_RETRY_DELAY_MS / 1000L);
+        updateButton.setEnabled(false);
+        updateButton.setText("Обновить APK");
+        refreshUpdateRetryUi();
+        showUpdateRetryDialog();
+        Log.i(TAG, "update retry scheduled (stage=" + updateRetryStageName(stage)
+                + ", attempt=" + updateRetryAttempt + ", delayMs=" + UPDATE_RETRY_DELAY_MS + "): "
+                + updateRetryError);
+        ui.postDelayed(updateRetryTick, UPDATE_RETRY_TICK_MS);
+    }
+
+    private void launchUpdateRetry() {
+        if (updateRetryStage == RETRY_NONE) {
+            return;
+        }
+        if (isFinishing() || isDestroyed() || !resumed) {
+            cancelUpdateRetries("inactive");
+            return;
+        }
+        int stage = updateRetryStage;
+        UpdateManager.Info info = updateRetryInfo;
+        File apk = updateRetryApk;
+        int attempt = updateRetryAttempt;
+        ui.removeCallbacks(updateRetryTick);
+        updateRetryStage = RETRY_NONE;
+        updateRetryInfo = null;
+        updateRetryApk = null;
+        updateRetryRemaining = 0;
+        dismissUpdateRetryDialog();
+        Log.i(TAG, "update retry started (stage=" + updateRetryStageName(stage)
+                + ", attempt=" + attempt + ")");
+        if (stage == RETRY_CHECK) {
+            checkForUpdate(true);
+        } else if (stage == RETRY_DOWNLOAD) {
+            if (info == null) {
+                updateRetryAttempt = 0;
+                return;
+            }
+            statusView.setTextColor(Ui.COLOR_MUTED);
+            statusView.setText("Повторное скачивание обновления…");
+            startUpdate(info);
+        } else if (stage == RETRY_INSTALL) {
+            if (apk == null || !apk.isFile()) {
+                scheduleUpdateRetry(RETRY_CHECK, null, null,
+                        "Файл обновления не найден, проверяю обновления заново.");
+                return;
+            }
+            statusView.setTextColor(Ui.COLOR_MUTED);
+            statusView.setText("Открытие установщика…");
+            updateButton.setEnabled(true);
+            installDownloaded(apk);
+        }
+    }
+
+    private void cancelUpdateRetries(String reason) {
+        if (updateRetryStage == RETRY_NONE) {
+            dismissUpdateRetryDialog();
+            return;
+        }
+        int stage = updateRetryStage;
+        int remaining = updateRetryRemaining;
+        ui.removeCallbacks(updateRetryTick);
+        updateRetryStage = RETRY_NONE;
+        updateRetryInfo = null;
+        updateRetryApk = null;
+        updateRetryRemaining = 0;
+        updateRetryAttempt = 0;
+        dismissUpdateRetryDialog();
+        Log.i(TAG, "update retry cancelled (stage=" + updateRetryStageName(stage)
+                + ", remainingSec=" + remaining + ", reason=" + reason + ")");
         if (isFinishing() || isDestroyed()) {
             return;
         }
-        statusView.setTextColor(Ui.COLOR_ERR);
-        statusView.setText(message);
-        try {
-            Ui.dialogBuilder(this)
-                    .setTitle("Обновление приложения")
-                    .setMessage(message)
-                    .setPositiveButton("OK", null)
-                    .show();
-        } catch (Throwable ignored) {
+        if (!checkingUpdate && !downloadingUpdate) {
+            updateButton.setEnabled(true);
+            updateButton.setText("Обновить APK");
         }
+        statusView.setTextColor(Ui.COLOR_MUTED);
+        statusView.setText("Попытки обновления отменены");
     }
 }

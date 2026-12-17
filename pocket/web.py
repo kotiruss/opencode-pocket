@@ -7,6 +7,7 @@ import binascii
 import json
 import math
 import re
+import socket
 import sys
 import time
 import traceback
@@ -313,6 +314,32 @@ class PocketHandler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
             except (BrokenPipeError, ConnectionError, OSError):
                 pass
+        self._finish_response()
+
+    def _finish_response(self) -> None:
+        """Send FIN and let the peer drain the response before closing the socket.
+
+        BaseHTTPRequestHandler/TCPServer would otherwise close the socket right
+        after the last write. On Windows, or when forwarding through a tunnel
+        such as ngrok, that can reset the connection while response bytes are
+        still queued, truncating large bodies (notably the APK download) and
+        leaving the phone waiting for the rest until its read timeout.
+        """
+        try:
+            self.wfile.flush()
+        except Exception:
+            pass
+        conn = self.connection
+        try:
+            conn.shutdown(socket.SHUT_WR)
+        except OSError:
+            return
+        try:
+            conn.settimeout(2.0)
+            while conn.recv(4096):
+                pass
+        except OSError:
+            pass
 
     def _html(self, status: int, text: str, cookies: list[str] | None = None) -> None:
         self._send(status, text.encode("utf-8"), cookies=cookies)
