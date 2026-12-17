@@ -223,6 +223,37 @@ def cmd_revoke_all(args) -> int:
     return 0
 
 
+def cmd_plugin(args) -> int:
+    from . import plugin
+
+    if args.action == "install":
+        state = plugin.install()
+        print(f"Плагин OpenCode Pocket {state['version']} установлен: {state['dir']}")
+        print("Перезапустите OpenCode (или откройте его заново), чтобы плагин заработал.")
+        return 0
+    if args.action == "remove":
+        removed = plugin.uninstall()
+        print("Плагин удалён." if removed else "Плагина не было.")
+        return 0
+    state = plugin.status()
+    if state["installed"]:
+        print("Плагин: установлен" + ("" if state["up_to_date"] else " (есть обновление)"))
+        print("Папка:", state["dir"])
+    elif state["disabled"]:
+        print("Плагин: удалён пользователем (автозамена отключена)")
+    else:
+        print("Плагин: не установлен")
+    print("Конфигурация OpenCode:", state["config_dir"],
+          "(найдена)" if state["config_exists"] else "(папка не найдена)")
+    return 0
+
+
+def cmd_autostart(args) -> int:
+    from .autostart import run_autostart
+
+    return run_autostart(host=args.host, port=args.port)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m pocket", description="OpenCode Pocket — лёгкий веб-клиент для OpenCode")
     parser.add_argument("--version", action="version", version=f"pocket {__version__}")
@@ -271,10 +302,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", default=config.DEFAULT_HOST)
     p.set_defaults(func=cmd_tunnel)
 
+    p = sub.add_parser("plugin", help="плагин автозапуска для OpenCode (status/install/remove)")
+    p.add_argument("action", choices=["status", "install", "remove"])
+    p.set_defaults(func=cmd_plugin)
+
     p = sub.add_parser("_tunnel", help=argparse.SUPPRESS)
     p.add_argument("--port", type=int, default=config.DEFAULT_PORT)
     p.add_argument("--host", default=config.DEFAULT_HOST)
     p.set_defaults(func=cmd_tunnel_daemon)
+
+    p = sub.add_parser("_autostart", help=argparse.SUPPRESS)
+    p.add_argument("--port", type=int, default=None)
+    p.add_argument("--host", default=None)
+    p.set_defaults(func=cmd_autostart)
     return parser
 
 

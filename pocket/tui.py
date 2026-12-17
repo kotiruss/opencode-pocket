@@ -16,7 +16,7 @@ import shutil
 import sys
 import time
 
-from . import __version__, config
+from . import __version__, autostart, config, plugin as pocket_plugin
 from .auth import Auth
 from .service import (
     copy_to_clipboard,
@@ -50,6 +50,7 @@ MENU_ITEMS = [
     "Сменить пароль",
     "Одноразовая ссылка для браузера (pair)",
     "Устройства и отзыв доступа",
+    "Плагин OpenCode (автозапуск)",
     "Обновить статус",
     "Выход",
 ]
@@ -287,7 +288,8 @@ def render_dashboard(host: str, port: int, notice: str = "") -> None:
     clear()
     _header()
     if notice:
-        print("  " + notice)
+        for line in notice.splitlines():
+            print("  " + line)
         print()
 
     store = Store()
@@ -336,6 +338,29 @@ def render_dashboard(host: str, port: int, notice: str = "") -> None:
         lines.append(row("Устройства", paint(f"● {devices} подключено", "green")))
     else:
         lines.append(row("Устройства", paint("○ нет подключённых", "dim")))
+
+    pstate = pocket_plugin.status()
+    if pstate["installed"]:
+        if pstate["up_to_date"]:
+            plugin_text = paint("● установлен", "green") + paint(f"  v{pstate['version']}", "dim")
+        else:
+            plugin_text = paint("● установлен, есть обновление", "yellow")
+        last = autostart.last_status()
+        if last and last.get("at"):
+            stamp = time.strftime("%d.%m %H:%M", time.localtime(last["at"]))
+            if last.get("ok"):
+                plugin_text += paint(f"  автозапуск: {stamp} ok", "dim")
+            else:
+                plugin_text += paint(f"  автозапуск: {stamp} ошибка", "yellow")
+        lines.append(row("Плагин", plugin_text))
+    elif pstate["disabled"]:
+        lines.append(row("Плагин", paint("○ удалён (автозапуск отключён)", "dim")
+                         + paint("  — пункт 7", "dim")))
+    elif not pstate["config_exists"]:
+        lines.append(row("Плагин", paint("○ OpenCode не найден", "dim")))
+    else:
+        lines.append(row("Плагин", paint("○ не установлен", "yellow")
+                         + paint("  — пункт 7", "dim")))
 
     if oc_up:
         lines.append(row("OpenCode", paint("● доступен", "green") + paint(f"  {oc_url}", "dim")))
@@ -529,6 +554,101 @@ def _action_devices() -> None:
                 _pause()
 
 
+def _action_plugin(host: str, port: int) -> None:
+    clear()
+    _header()
+    st = pocket_plugin.status()
+    if st["installed"]:
+        if st["up_to_date"]:
+            state_text = paint("● установлен", "green") + paint(f"  v{st['version']}", "dim")
+        else:
+            state_text = paint("● установлен, но файлы устарели", "yellow")
+    elif st["disabled"]:
+        state_text = paint("○ удалён (автозапуск отключён)", "yellow")
+    elif not st["config_exists"]:
+        state_text = paint("○ OpenCode не найден", "yellow")
+    else:
+        state_text = paint("○ не установлен", "yellow")
+
+    def row(label: str, value: str) -> str:
+        return paint(label.ljust(12), "dim") + value
+
+    lines = [row("Плагин", state_text), row("Папка", st["dir"])]
+    lines.append(row("OpenCode", st["config_dir"]
+                     + ("" if st["config_exists"] else "  (папка не найдена)")))
+    last = autostart.last_status()
+    if last and last.get("at"):
+        stamp = time.strftime("%d.%m.%Y %H:%M", time.localtime(last["at"]))
+        mark = "успешно" if last.get("ok") else "ошибка"
+        info = f"{mark} · {stamp}"
+        message = last.get("message") or ""
+        if message:
+            info += " · " + message
+        lines.append(row("Автозапуск", paint(info, "green" if last.get("ok") else "yellow")))
+        if last.get("url"):
+            lines.append(row("Адрес", paint(str(last["url"]), "cyan")))
+    else:
+        lines.append(row("Автозапуск", paint("ещё не запускался плагином", "dim")))
+    print(box(lines, title="плагин OpenCode"))
+    print(paint("  Плагин поднимает сервер Pocket и туннель при старте OpenCode;", "dim"))
+    print(paint("  пароль и подключённые устройства сохраняются.", "dim"))
+    print()
+
+    choices: list[str] = []
+    if st["installed"] and st["up_to_date"]:
+        choices.append("Переустановить плагин")
+    elif st["installed"]:
+        choices.append("Обновить плагин")
+    else:
+        choices.append("Установить плагин")
+    if st["installed"]:
+        choices.append("Удалить плагин")
+    choices.append("Назад")
+    choice = menu("действия", choices)
+    if choice is None:
+        return
+    action = choices[choice]
+    if action == "Назад":
+        return
+    if action == "Удалить плагин":
+        print(paint("  Удалить плагин? Автозапуск через OpenCode отключится [y/N]: ", "cyan"),
+              end="", flush=True)
+        try:
+            answer = sys.stdin.readline().strip().lower() if not sys.stdin.isatty() else input().strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if answer not in ("y", "yes", "д", "да"):
+            print(paint("  Отменено.", "yellow"))
+            _pause()
+            return
+        removed = pocket_plugin.uninstall()
+        print()
+        print(box([
+            paint("Плагин удалён.", "green") if removed else paint("Плагина не было.", "dim"),
+            "Автозапуск через OpenCode отключён.",
+            "Сервер Pocket продолжит работать, пока вы не выберете «Остановить всё».",
+        ], title="плагин"))
+        _pause()
+        return
+    try:
+        state = pocket_plugin.install()
+        done_lines = [
+            paint("Плагин установлен.", "green"),
+            "Папка: " + state["dir"],
+            "OpenCode подхватит его при следующем запуске (если OpenCode уже открыт — перезапустите его).",
+            (paint("Сервер Pocket и туннель уже запущены — автозапуск сработает сам.", "dim")
+             if _all_running(host, port)
+             else paint("При следующем запуске OpenCode Pocket поднимется автоматически.", "dim")),
+        ]
+        print()
+        print(box(done_lines, title="готово"))
+    except OSError as exc:
+        print()
+        print(box([paint("Не удалось установить плагин.", "red"), str(exc)], title="ошибка"))
+    _pause()
+
+
 # ------------------------------------------------------------------------ main
 def run_tui(host: str, port: int, *, auto_start: bool = True, no_color: bool = False) -> int:
     configure_stdio()
@@ -536,25 +656,31 @@ def run_tui(host: str, port: int, *, auto_start: bool = True, no_color: bool = F
         _enable_vt()  # needed even with --no-color/NO_COLOR so screen clearing works
     use_color(False if no_color else supports_color())
 
-    notice = ""
+    notes: list[str] = []
     if auto_start:
+        changed, why = pocket_plugin.auto_install()
+        if changed:
+            notes.append(paint("✓ Плагин OpenCode установлен (автозапуск при старте OpenCode).", "green"))
+        elif why.startswith("error"):
+            notes.append(paint("! Не удалось установить плагин OpenCode (пункт 7).", "yellow"))
         store = Store()
         auth = Auth(store)
         if not auth.has_password or not _all_running(host, port):
             ok, _url, copied = _action_start(host, port)
             if ok:
-                notice = paint("✓ Запущено. " + ("Адрес скопирован в буфер обмена."
-                                                   if copied else "Адрес — в строке «Адрес»."), "green")
+                notes.append(paint("✓ Запущено. " + ("Адрес скопирован в буфер обмена."
+                                                      if copied else "Адрес — в строке «Адрес»."), "green"))
             elif auth.has_password:
-                notice = paint("! Автозапуск не удался: выберите пункт 1 или проверьте логи.", "red")
+                notes.append(paint("! Автозапуск не удался: выберите пункт 1 или проверьте логи.", "red"))
             else:
-                notice = paint("! Пароль не задан: выберите пункт 1, чтобы задать его и запустить всё.", "yellow")
+                notes.append(paint("! Пароль не задан: выберите пункт 1, чтобы задать его и запустить всё.", "yellow"))
+    notice = "\n".join(notes)
 
     while True:
         render_dashboard(host, port, notice)
         notice = ""
-        choice = menu("меню", MENU_ITEMS, footer="Enter — выход · 1–8 — выбрать пункт")
-        if choice is None or choice == 7:
+        choice = menu("меню", MENU_ITEMS, footer="Enter — выход · 1–9 — выбрать пункт")
+        if choice is None or choice == len(MENU_ITEMS) - 1:
             print(paint("  Закрыто. Сервер и туннель продолжат работать в фоне.", "dim"))
             return 0
         if choice == 0:
@@ -571,4 +697,6 @@ def run_tui(host: str, port: int, *, auto_start: bool = True, no_color: bool = F
         elif choice == 5:
             _action_devices()
         elif choice == 6:
+            _action_plugin(host, port)
+        elif choice == 7:
             continue  # dashboard refresh

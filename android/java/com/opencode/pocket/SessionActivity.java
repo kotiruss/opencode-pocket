@@ -38,6 +38,8 @@ public class SessionActivity extends Activity {
     private boolean firstRender = true;
     private boolean reloadPending = false;
     private String lastSignature = "";
+    /** Ключи tool-блоков, раскрытых пользователем (по умолчанию все свёрнуты). */
+    private final java.util.HashSet<String> expandedTools = new java.util.HashSet<String>();
 
     private TextView titleView;
     private TextView metaView;
@@ -356,7 +358,8 @@ public class SessionActivity extends Activity {
                 if (it == null) {
                     continue;
                 }
-                sig.append("|I:").append(it.optString("kind")).append(':').append(it.optString("who"))
+                sig.append("|I:").append(it.optString("id")).append(':').append(it.optString("kind"))
+                        .append(':').append(it.optString("who"))
                         .append(':').append(it.optString("time")).append(':').append(it.optString("status"))
                         .append(':').append(it.optString("text").hashCode());
             }
@@ -484,6 +487,7 @@ public class SessionActivity extends Activity {
         boolean isTool = "tool".equals(kind);
         boolean isInfo = "info".equals(kind);
         boolean isError = "error".equals(kind);
+        boolean toolError = isTool && "error".equals(status);
 
         LinearLayout block = new LinearLayout(this);
         block.setOrientation(LinearLayout.VERTICAL);
@@ -505,21 +509,59 @@ public class SessionActivity extends Activity {
             header.append(" [").append(status).append("]");
         }
         int headerColor = Ui.COLOR_MUTED;
-        if (isError) {
+        if (isError || toolError) {
             headerColor = Ui.COLOR_ERR;
         } else if (isUser) {
             headerColor = Ui.COLOR_BLUE;
         }
-        block.addView(Ui.text(this, header.toString(), 11, headerColor, true), Ui.matchWrap());
+        String baseHeader = header.toString();
 
-        int textColor = Ui.COLOR_TEXT;
-        if (isError) {
-            textColor = Ui.COLOR_ERR;
-        } else if (isTool || isInfo) {
-            textColor = 0xFF333333;
+        if (isTool) {
+            // Вызов инструмента по умолчанию свёрнут; тап по блоку раскрывает/сворачивает.
+            String key = it.optString("id", "");
+            if (key.length() == 0) {
+                key = "tool|" + who + "|" + time;
+            }
+            final String toolKey = key;
+            final String toolHeader = baseHeader;
+            final boolean[] expanded = {expandedTools.contains(toolKey)};
+            final TextView headerView = Ui.text(this,
+                    toolHeader + (text.length() > 0 ? (expanded[0] ? "  ▾" : "  ▸") : ""),
+                    12, headerColor, true);
+            block.addView(headerView, Ui.matchWrap());
+            if (text.length() > 0) {
+                final TextView body = Ui.text(this, text, 13,
+                        toolError ? Ui.COLOR_ERR : 0xFF333333, false);
+                body.setVisibility(expanded[0] ? View.VISIBLE : View.GONE);
+                LinearLayout.LayoutParams bodyLp = Ui.matchWrap();
+                bodyLp.setMargins(0, Ui.dp(this, 3), 0, 0);
+                block.addView(body, bodyLp);
+                View.OnClickListener toggle = new View.OnClickListener() {
+                    public void onClick(View v) {
+                        expanded[0] = !expanded[0];
+                        if (expanded[0]) {
+                            expandedTools.add(toolKey);
+                        } else {
+                            expandedTools.remove(toolKey);
+                        }
+                        headerView.setText(toolHeader + (expanded[0] ? "  ▾" : "  ▸"));
+                        body.setVisibility(expanded[0] ? View.VISIBLE : View.GONE);
+                    }
+                };
+                headerView.setOnClickListener(toggle);
+                block.setOnClickListener(toggle);
+            }
+        } else {
+            block.addView(Ui.text(this, baseHeader, 11, headerColor, true), Ui.matchWrap());
+            int textColor = Ui.COLOR_TEXT;
+            if (isError) {
+                textColor = Ui.COLOR_ERR;
+            } else if (isInfo) {
+                textColor = 0xFF333333;
+            }
+            float sp = (isUser || "assistant".equals(kind) || isError) ? 15 : 13;
+            block.addView(Ui.text(this, text, sp, textColor, false), Ui.matchWrap());
         }
-        float sp = (isUser || "assistant".equals(kind) || isError) ? 15 : 13;
-        block.addView(Ui.text(this, text, sp, textColor, false), Ui.matchWrap());
 
         LinearLayout.LayoutParams lp = Ui.matchWrap();
         lp.setMargins(0, 0, 0, Ui.dp(this, 3));

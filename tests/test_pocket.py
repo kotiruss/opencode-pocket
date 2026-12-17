@@ -9,8 +9,9 @@ import time
 import unittest
 import urllib.parse
 from pathlib import Path
+from unittest import mock
 
-from pocket import render, tui
+from pocket import autostart, plugin, render, tui
 from pocket.auth import Auth, hash_password, verify_password, generate_password, parse_cookie
 from pocket.oc import OCError
 from pocket.store import Store
@@ -496,6 +497,9 @@ class WebTests(unittest.TestCase):
         kinds = [i["kind"] for i in data["items"]]
         for expected in ("user", "assistant", "tool"):
             self.assertIn(expected, kinds)
+        ids = [i["id"] for i in data["items"]]
+        self.assertTrue(all(ids))
+        self.assertEqual(len(ids), len(set(ids)))
         text_all = "\n".join(i["text"] for i in data["items"])
         self.assertIn("Привет <b>мир</b>", text_all)
         self.assertIn("network down", text_all)
@@ -662,6 +666,121 @@ class TuiTests(unittest.TestCase):
         finally:
             tui._read_secret = old_reader
         self.assertFalse(self.auth.has_password)
+
+    def test_menu_has_plugin_item_and_exit_last(self):
+        self.assertIn("Плагин OpenCode (автозапуск)", tui.MENU_ITEMS)
+        self.assertEqual(tui.MENU_ITEMS[-1], "Выход")
+        self.assertEqual(len(tui.MENU_ITEMS), 9)
+
+
+class PluginTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.config_dir = root / "opencode-config"
+        self.config_dir.mkdir()
+        self.state_dir = root / "state"
+        self.env = mock.patch.dict(os.environ, {
+            "OPENCODE_CONFIG_DIR": str(self.config_dir),
+            "POCKET_STATE_DIR": str(self.state_dir),
+        })
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def test_install_status_update_and_remove(self):
+        state = plugin.status()
+        self.assertFalse(state["installed"])
+        self.assertTrue(state["config_exists"])
+        changed, why = plugin.auto_install()
+        self.assertTrue(changed)
+        self.assertEqual(why, "installed")
+        self.assertEqual(plugin.auto_install(), (False, "up_to_date"))
+
+        state = plugin.status()
+        self.assertTrue(state["installed"])
+        self.assertTrue(state["up_to_date"])
+        for path in plugin.target_paths().values():
+            content = path.read_text(encoding="utf-8")
+            self.assertNotIn("__POCKET_", content)
+            self.assertIn(str(plugin.repo_root()).replace("\\", "\\\\"), content)
+            self.assertIn("_autostart", content)
+        self.assertTrue(plugin.server_file().exists())
+        self.assertEqual(plugin.server_file().parent, plugin.plugins_dir())
+        self.assertEqual(plugin.tui_file().parent, plugin.plugin_dir())
+        self.assertTrue(plugin.install()["up_to_date"])
+
+        # Remove: disables auto-install until the user installs it explicitly.
+        self.assertTrue(plugin.uninstall())
+        state = plugin.status()
+        self.assertFalse(state["installed"])
+        self.assertTrue(state["disabled"])
+        self.assertFalse(plugin.server_file().exists())
+        self.assertFalse(plugin.tui_file().exists())
+        self.assertEqual(plugin.auto_install(), (False, "disabled"))
+        self.assertTrue(plugin.status()["disabled"])
+        self.assertTrue(plugin.install()["up_to_date"])
+        self.assertFalse(plugin.status()["disabled"])
+
+    def test_auto_install_skips_when_opencode_config_missing(self):
+        os.environ["OPENCODE_CONFIG_DIR"] = str(Path(self.tmp.name) / "missing")
+        self.assertFalse(plugin.status()["config_exists"])
+        self.assertEqual(plugin.auto_install(), (False, "no_opencode_config"))
+
+    def test_autostart_does_not_create_password(self):
+        with mock.patch.object(autostart, "ensure_started") as start:
+            self.assertEqual(autostart.run_autostart(), 0)
+            start.assert_not_called()
+        status = autostart.last_status()
+        self.assertIsNotNone(status)
+        self.assertFalse(status["ok"])
+        self.assertIn("пароль", status["message"])
+        self.assertIn("пароль", autostart.log_tail(50))
+        self.assertFalse((self.state_dir / "autostart.lock").exists())
+
+    def test_autostart_reuses_running_services_and_respects_lock(self):
+        with mock.patch.object(autostart, "fully_running", return_value=True), \
+                mock.patch.object(autostart, "ensure_started") as start:
+            self.assertEqual(autostart.run_autostart(), 0)
+            start.assert_not_called()
+        status = autostart.last_status()
+        self.assertTrue(status["ok"])
+        self.assertEqual(status["message"], "уже работает")
+
+        lock = self.state_dir / "autostart.lock"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        lock.write_text(str(os.getpid()), encoding="utf-8")
+        with mock.patch.object(autostart, "fully_running") as check, \
+                mock.patch.object(autostart, "ensure_started") as start:
+            self.assertEqual(autostart.run_autostart(), 0)
+            check.assert_not_called()
+            start.assert_not_called()
+        self.assertTrue(lock.exists())
+        self.assertIn("уже выполняется", autostart.log_tail(50))
+
+    def test_autostart_starts_when_password_present(self):
+        store = Store(self.state_dir / "state.json")
+        Auth(store).set_password("long-enough-1")
+        with mock.patch.object(autostart, "fully_running", return_value=False), \
+                mock.patch.object(autostart, "ensure_started",
+                                  return_value=(True, "https://example.trycloudflare.com", False)) as start:
+            self.assertEqual(autostart.run_autostart(), 0)
+            start.assert_called_once()
+        status = autostart.last_status()
+        self.assertTrue(status["ok"])
+        self.assertEqual(status["url"], "https://example.trycloudflare.com")
+        self.assertFalse((self.state_dir / "autostart.lock").exists())
+
+    def test_autostart_failure_is_reported(self):
+        store = Store(self.state_dir / "state.json")
+        Auth(store).set_password("long-enough-1")
+        with mock.patch.object(autostart, "fully_running", return_value=False), \
+                mock.patch.object(autostart, "ensure_started", return_value=(False, "", False)):
+            self.assertEqual(autostart.run_autostart(), 1)
+        status = autostart.last_status()
+        self.assertFalse(status["ok"])
 
 
 if __name__ == "__main__":

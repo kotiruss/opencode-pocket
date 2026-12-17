@@ -538,39 +538,41 @@ def mobile_items(messages: list[dict], *, full: bool = False, now: float | None 
     now = now if now is not None else time.time()
     items: list[dict] = []
 
-    def add(kind: str, who: str, tstr: str, text: str, status: str = "") -> None:
+    def add(kind: str, who: str, tstr: str, text: str, status: str = "", item_id: str = "") -> None:
         text = (text or "").rstrip()
         if not text and not status:
             return
-        items.append({"kind": kind, "who": who, "time": tstr, "text": text, "status": status})
+        items.append({"id": item_id, "kind": kind, "who": who, "time": tstr, "text": text, "status": status})
 
-    for m in messages:
+    for mi, m in enumerate(messages):
         if not isinstance(m, dict):
             continue
         mtype = m.get("type") or ""
+        mid = str(m.get("id") or f"m{mi}")
         tstr = _hdr_time(m, now)
         if mtype == "user":
             text, _ = clip(m.get("text") or "", TEXT_FULL if full else TEXT_LIMIT)
             files = m.get("files") or []
             if files:
                 text += f"\n[вложений: {len(files)}]"
-            add("user", "Вы", tstr, text)
+            add("user", "Вы", tstr, text, item_id=f"u:{mid}")
         elif mtype == "assistant":
-            for c in m.get("content") or []:
+            for ci, c in enumerate(m.get("content") or []):
                 if not isinstance(c, dict):
                     continue
                 ctype = c.get("type")
+                cid = str(c.get("id") or ci)
                 if ctype == "text":
                     text, _ = clip(c.get("text") or "", TEXT_FULL if full else TEXT_LIMIT)
                     if text.strip():
-                        add("assistant", "Агент", tstr, text)
+                        add("assistant", "Агент", tstr, text, item_id=f"a:{mid}:text:{cid}")
                 elif ctype == "reasoning":
                     text = c.get("text") or ""
                     if not text.strip():
                         continue
                     if full:
                         text, _ = clip(text, REASON_FULL)
-                        add("info", "Размышления", tstr, text)
+                        add("info", "Размышления", tstr, text, item_id=f"a:{mid}:reason:{cid}")
                 elif ctype == "tool":
                     name = c.get("name") or "tool"
                     state = c.get("state") if isinstance(c.get("state"), dict) else {}
@@ -585,30 +587,31 @@ def mobile_items(messages: list[dict], *, full: bool = False, now: float | None 
                         chunks.append(output)
                     if status == "error" and state.get("error"):
                         chunks.append("Ошибка: " + _error_text(state.get("error"))[:500])
-                    add("tool", "Инструмент: " + name, tstr, "\n".join(chunks), status=status)
+                    add("tool", "Инструмент: " + name, tstr, "\n".join(chunks), status=status,
+                        item_id=f"a:{mid}:tool:{cid}")
             if m.get("error"):
-                add("error", "Ошибка", tstr, _error_text(m.get("error"))[:800])
+                add("error", "Ошибка", tstr, _error_text(m.get("error"))[:800], item_id=f"a:{mid}:error")
         elif mtype == "shell":
             cmd, _ = clip(m.get("command") or "", 300 if not full else 2000)
             output = ((m.get("output") or {}).get("output") if isinstance(m.get("output"), dict) else "") or ""
             output, _ = clip(output, TOOL_OUTPUT_FULL if full else TOOL_OUTPUT_LIMIT)
             text = ("$ " + cmd + ("\n" + output if output else "")).strip()
-            add("tool", "Команда", tstr, text, status=m.get("status") or "")
+            add("tool", "Команда", tstr, text, status=m.get("status") or "", item_id=f"sh:{mid}")
         elif mtype == "idle":
             if m.get("error"):
-                add("error", "Ошибка", tstr, _error_text(m.get("error"))[:800])
+                add("error", "Ошибка", tstr, _error_text(m.get("error"))[:800], item_id=f"idle:{mid}:error")
         elif mtype in ("system", "synthetic", "skill", "compaction"):
             text = m.get("text") or m.get("description") or ""
             if str(text).strip():
                 text, _ = clip(text, OTHER_FULL if full else OTHER_LIMIT)
-                add("info", mtype, tstr, text)
+                add("info", mtype, tstr, text, item_id=f"i:{mid}")
         elif mtype in ("agent-switched", "model-switched", "location-switched"):
             continue
         else:
             text = m.get("text") or m.get("description") or ""
             if isinstance(text, str) and text.strip():
                 text, _ = clip(text, OTHER_FULL if full else OTHER_LIMIT)
-                add("info", mtype or "сообщение", tstr, text)
+                add("info", mtype or "сообщение", tstr, text, item_id=f"o:{mid}")
     return items
 
 
