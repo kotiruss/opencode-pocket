@@ -52,6 +52,11 @@ public class SessionActivity extends Activity {
     private final ArrayList<FormView> formViews = new ArrayList<FormView>();
     private final HashMap<String, Map<String, Object>> savedFormValues =
             new HashMap<String, Map<String, Object>>();
+    /** Кэш открытого чата: при возврате в течение 10 минут показываем его сразу. */
+    private SessionCache.Entry cachedEntry;
+    private JSONObject lastResponse;
+    private boolean restoreScrollPending = false;
+    private int restoreScrollY = 0;
 
     private TextView titleView;
     private TextView metaView;
@@ -110,9 +115,26 @@ public class SessionActivity extends Activity {
         Ui.useTheme(this);
         Ui.applyWindow(this);
         builtDark = Prefs.isDark(this);
+        cachedEntry = SessionCache.get(sid);
+        if (cachedEntry != null) {
+            if (cachedEntry.expandedTools != null) {
+                expandedTools.addAll(cachedEntry.expandedTools);
+            }
+            if (cachedEntry.savedFormValues != null) {
+                for (Map.Entry<String, Map<String, Object>> e : cachedEntry.savedFormValues.entrySet()) {
+                    if (e.getValue() != null) {
+                        savedFormValues.put(e.getKey(), new HashMap<String, Object>(e.getValue()));
+                    }
+                }
+            }
+        }
         buildUi();
+        if (cachedEntry != null && cachedEntry.inputText != null && cachedEntry.inputText.length() > 0) {
+            input.setText(cachedEntry.inputText);
+            input.setSelection(input.getText().length());
+        }
         String title = getIntent().getStringExtra("title");
-        if (title != null && title.length() > 0) {
+        if (cachedEntry == null && title != null && title.length() > 0) {
             titleView.setText(title);
         }
     }
@@ -221,7 +243,31 @@ public class SessionActivity extends Activity {
             return;
         }
         resumed = true;
-        load(firstRender);
+        if (cachedEntry != null) {
+            SessionCache.Entry entry = cachedEntry;
+            cachedEntry = null;
+            restoreScrollY = entry.scrollY;
+            restoreScrollPending = true;
+            boolean active = false;
+            if (entry.response != null) {
+                try {
+                    active = render(entry.response);
+                } catch (Throwable ignored) {
+                    lastMessagesSig = "";
+                    lastFormsSig = "";
+                    firstRender = true;
+                    restoreScrollPending = false;
+                }
+            }
+            if (lastResponse != null) {
+                setStatus(Ui.COLOR_MUTED, active
+                        ? "Агент выполняется · автообновление 5 с"
+                        : "Автообновление 5 с");
+            }
+            load(firstRender);
+        } else {
+            load(firstRender);
+        }
     }
 
     @Override
@@ -229,6 +275,28 @@ public class SessionActivity extends Activity {
         super.onPause();
         resumed = false;
         ui.removeCallbacks(poll);
+        saveToCache();
+    }
+
+    private void saveToCache() {
+        if (sid == null || sid.length() == 0 || lastResponse == null) {
+            return;
+        }
+        try {
+            captureOpenForms();
+        } catch (Throwable ignored) {
+        }
+        SessionCache.Entry entry = new SessionCache.Entry();
+        entry.response = lastResponse;
+        entry.expandedTools = new HashSet<String>(expandedTools);
+        for (Map.Entry<String, Map<String, Object>> e : savedFormValues.entrySet()) {
+            if (e.getValue() != null) {
+                entry.savedFormValues.put(e.getKey(), new HashMap<String, Object>(e.getValue()));
+            }
+        }
+        entry.inputText = input != null && input.getText() != null ? input.getText().toString() : "";
+        entry.scrollY = scroll != null ? scroll.getScrollY() : 0;
+        SessionCache.put(sid, entry);
     }
 
     @Override
@@ -244,6 +312,9 @@ public class SessionActivity extends Activity {
     }
 
     private void handleUnauthorized() {
+        lastResponse = null;
+        cachedEntry = null;
+        SessionCache.clear();
         Prefs.clearToken(this);
         Toast.makeText(this, "Сессия истекла. Подключите телефон заново.", Toast.LENGTH_LONG).show();
         startActivity(new Intent(this, PairActivity.class));
@@ -381,6 +452,7 @@ public class SessionActivity extends Activity {
 
     /** Updates UI from the API response; returns whether the session is active. */
     private boolean render(JSONObject res) {
+        lastResponse = res;
         JSONObject sess = res.optJSONObject("session");
         if (sess == null) {
             sess = new JSONObject();
@@ -485,12 +557,23 @@ public class SessionActivity extends Activity {
         }
 
         boolean hasFormsNow = forms != null && forms.length() > 0;
-        final boolean scrollTop = formsChanged && hasFormsNow || wasFirst && hasFormsNow;
-        final boolean scrollToBottom = !scrollTop && wasAtBottom;
+        final boolean useCachedScroll = restoreScrollPending && wasFirst;
+        restoreScrollPending = false;
+        final int cachedY = restoreScrollY;
+        final boolean scrollTop = !useCachedScroll && (formsChanged && hasFormsNow || wasFirst && hasFormsNow);
+        final boolean scrollToBottom = !useCachedScroll && !scrollTop && wasAtBottom;
         final int restoreY = oldY;
         scroll.post(new Runnable() {
             public void run() {
-                if (scrollTop) {
+                if (useCachedScroll) {
+                    // Высота содержимого становится известна после разметки.
+                    scroll.post(new Runnable() {
+                        public void run() {
+                            int max = Math.max(0, content.getHeight() - scroll.getHeight());
+                            scroll.scrollTo(0, Math.max(0, Math.min(cachedY, max)));
+                        }
+                    });
+                } else if (scrollTop) {
                     scroll.scrollTo(0, 0);
                 } else if (scrollToBottom) {
                     scroll.fullScroll(View.FOCUS_DOWN);
@@ -790,6 +873,26 @@ public class SessionActivity extends Activity {
         args.setMinLines(2);
         args.setMaxLines(5);
         box.addView(args, Ui.matchWrap());
+        if ("goal".equalsIgnoreCase(name)) {
+            box.addView(Ui.text(this, "Управление целью: pause — пауза, resume — продолжить, clear — сбросить.", 12, Ui.COLOR_MUTED, false), Ui.matchWrap());
+            LinearLayout quick = new LinearLayout(this);
+            quick.setOrientation(LinearLayout.HORIZONTAL);
+            final String[] presets = {"pause", "resume", "clear"};
+            final String[] labels = {"Пауза", "Продолжить", "Сбросить"};
+            for (int i = 0; i < presets.length; i++) {
+                final String preset = presets[i];
+                Button quickButton = Ui.button(this, labels[i]);
+                quickButton.setTextSize(12);
+                quickButton.setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) {
+                        args.setText(preset);
+                        args.setSelection(args.getText().length());
+                    }
+                });
+                quick.addView(quickButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            }
+            box.addView(quick, Ui.matchWrap());
+        }
         Ui.dialogBuilder(this)
                 .setTitle("Команда /" + name)
                 .setView(box)
