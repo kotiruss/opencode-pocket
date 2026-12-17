@@ -2,12 +2,26 @@ package com.opencode.pocket;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Matrix;
+import android.media.ExifInterface;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.util.Base64;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -21,6 +35,9 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -30,15 +47,34 @@ import java.util.concurrent.Executors;
 
 /** One session: messages, forms, commands, permissions, prompt input, interrupt, 5 s auto-refresh. */
 public class SessionActivity extends Activity {
+    private static final String TAG = "PocketSession";
     private static final int POLL_MS = 5000;
+    private static final int REQ_PICK_IMAGE = 4101;
+    private static final int REQ_CAPTURE_IMAGE = 4102;
+    private static final int MAX_ATTACHMENTS = 4;
+    /** Небольшие картинки (скриншоты) отправляем как есть, большие — сжимаем. */
+    private static final int MAX_KEEP_BYTES = 1536 * 1024;
+    private static final int MAX_DIMENSION = 1600;
+    private static final int JPEG_QUALITY = 82;
+    private static final int JPEG_MAX_BYTES = 2_500_000;
+
+    private static final class PendingImage {
+        String name;
+        String mime;
+        String base64;
+        int bytes;
+    }
 
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler();
+    private final ArrayList<PendingImage> attachments = new ArrayList<PendingImage>();
 
     private String sid;
     private boolean resumed = false;
     private boolean loading = false;
     private boolean sending = false;
+    private boolean processingImage = false;
+    private Uri cameraUri;
     private boolean permissionBusy = false;
     private boolean formBusy = false;
     private boolean commandsBusy = false;
@@ -66,6 +102,10 @@ public class SessionActivity extends Activity {
     private Button themeButton;
     private Button stopButton;
     private Button sendButton;
+    private Button photoButton;
+    private LinearLayout attachRow;
+    private TextView attachView;
+    private Button clearAttachButton;
     private EditText input;
     private ScrollView scroll;
     private LinearLayout content;
@@ -198,6 +238,19 @@ public class SessionActivity extends Activity {
         scroll.addView(content, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
+        attachRow = new LinearLayout(this);
+        attachRow.setOrientation(LinearLayout.HORIZONTAL);
+        attachRow.setGravity(Gravity.CENTER_VERTICAL);
+        attachView = Ui.text(this, "", 12, Ui.COLOR_MUTED, false);
+        attachView.setSingleLine(true);
+        attachView.setEllipsize(TextUtils.TruncateAt.END);
+        attachRow.addView(attachView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        clearAttachButton = Ui.button(this, "Убрать");
+        clearAttachButton.setTextSize(11);
+        attachRow.addView(clearAttachButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        attachRow.setVisibility(View.GONE);
+        root.addView(attachRow, Ui.matchWrap());
+
         LinearLayout inputRow = new LinearLayout(this);
         inputRow.setOrientation(LinearLayout.HORIZONTAL);
         inputRow.setGravity(Gravity.BOTTOM);
@@ -206,6 +259,10 @@ public class SessionActivity extends Activity {
         input.setMinLines(1);
         input.setMaxLines(3);
         inputRow.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        photoButton = Ui.button(this, "Фото");
+        photoButton.setTextSize(12);
+        photoButton.setTextColor(Ui.COLOR_BLUE);
+        inputRow.addView(photoButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         sendButton = Ui.button(this, "Отправить");
         inputRow.addView(sendButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(inputRow, Ui.matchWrap());
@@ -230,8 +287,501 @@ public class SessionActivity extends Activity {
                 sendPrompt();
             }
         });
+        photoButton.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                openPhotoMenu();
+            }
+        });
+        clearAttachButton.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                clearAttachments();
+            }
+        });
 
         setContentView(root);
+    }
+
+    // -------------------------------------------------------- photos (input)
+    private void openPhotoMenu() {
+        if (processingImage) {
+            Toast.makeText(this, "Фото ещё обрабатывается…", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (attachments.size() >= MAX_ATTACHMENTS) {
+            Toast.makeText(this, "Можно прикрепить не больше " + MAX_ATTACHMENTS + " фото", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Ui.dialogBuilder(this)
+                .setTitle("Прикрепить фото")
+                .setItems(new String[]{"Выбрать из галереи", "Сделать фото"}, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface dialog, int which) {
+                        if (which == 0) {
+                            pickFromGallery();
+                        } else {
+                            takePhoto();
+                        }
+                    }
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void pickFromGallery() {
+        Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+        intent.setType("image/*");
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try {
+            startActivityForResult(intent, REQ_PICK_IMAGE);
+            Log.i(TAG, "gallery picker opened");
+        } catch (ActivityNotFoundException e) {
+            Log.w(TAG, "gallery picker unavailable", e);
+            Toast.makeText(this, "Нет приложения для выбора фото", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void takePhoto() {
+        Uri uri;
+        try {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Images.Media.DISPLAY_NAME, "pocket_" + System.currentTimeMillis() + ".jpg");
+            values.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+            uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+        } catch (Throwable t) {
+            Log.w(TAG, "camera output uri failed", t);
+            uri = null;
+        }
+        if (uri == null) {
+            Toast.makeText(this, "Не удалось подготовить камеру", Toast.LENGTH_LONG).show();
+            return;
+        }
+        Intent intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+        intent.putExtra(MediaStore.EXTRA_OUTPUT, uri);
+        intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        cameraUri = uri;
+        try {
+            startActivityForResult(intent, REQ_CAPTURE_IMAGE);
+            Log.i(TAG, "camera opened");
+        } catch (ActivityNotFoundException e) {
+            cameraUri = null;
+            try {
+                getContentResolver().delete(uri, null, null);
+            } catch (Throwable ignored) {
+            }
+            Log.w(TAG, "camera app unavailable", e);
+            Toast.makeText(this, "Нет приложения камеры", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_IMAGE) {
+            if (resultCode != RESULT_OK || data == null) {
+                Log.i(TAG, "gallery pick cancelled resultCode=" + resultCode);
+                return;
+            }
+            ArrayList<Uri> uris = new ArrayList<Uri>();
+            ClipData clip = data.getClipData();
+            if (clip != null) {
+                for (int i = 0; i < clip.getItemCount(); i++) {
+                    Uri u = clip.getItemAt(i) == null ? null : clip.getItemAt(i).getUri();
+                    if (u != null) {
+                        uris.add(u);
+                    }
+                }
+            }
+            Uri single = data.getData();
+            if (single != null) {
+                uris.add(single);
+            }
+            if (uris.isEmpty()) {
+                Log.w(TAG, "gallery pick returned no uri");
+                return;
+            }
+            Log.i(TAG, "gallery picked count=" + uris.size());
+            processImageUris(uris);
+        } else if (requestCode == REQ_CAPTURE_IMAGE) {
+            Uri uri = cameraUri;
+            cameraUri = null;
+            if (resultCode != RESULT_OK) {
+                if (uri != null) {
+                    try {
+                        getContentResolver().delete(uri, null, null);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                Log.i(TAG, "camera cancelled resultCode=" + resultCode);
+                return;
+            }
+            if (uri == null) {
+                Log.w(TAG, "camera result without uri");
+                return;
+            }
+            Log.i(TAG, "camera captured " + uri);
+            ArrayList<Uri> uris = new ArrayList<Uri>();
+            uris.add(uri);
+            processImageUris(uris);
+        }
+    }
+
+    private void processImageUris(final ArrayList<Uri> uris) {
+        final int free = MAX_ATTACHMENTS - attachments.size();
+        if (free <= 0) {
+            Toast.makeText(this, "Можно прикрепить не больше " + MAX_ATTACHMENTS + " фото", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final ArrayList<Uri> take = new ArrayList<Uri>();
+        for (int i = 0; i < uris.size() && take.size() < free; i++) {
+            if (uris.get(i) != null) {
+                take.add(uris.get(i));
+            }
+        }
+        if (uris.size() > take.size()) {
+            Toast.makeText(this, "Можно прикрепить не больше " + MAX_ATTACHMENTS + " фото — лишние пропущены", Toast.LENGTH_LONG).show();
+        }
+        if (take.isEmpty()) {
+            return;
+        }
+        processingImage = true;
+        setStatus(Ui.COLOR_MUTED, "Обработка фото…");
+        Log.i(TAG, "processing images count=" + take.size());
+        io.execute(new Runnable() {
+            public void run() {
+                final ArrayList<PendingImage> loaded = new ArrayList<PendingImage>();
+                final ArrayList<String> errors = new ArrayList<String>();
+                for (Uri uri : take) {
+                    try {
+                        PendingImage img = readImage(uri);
+                        loaded.add(img);
+                        Log.i(TAG, "image ready name=" + img.name + " mime=" + img.mime
+                                + " bytes=" + img.bytes + " b64_chars=" + img.base64.length());
+                    } catch (Throwable t) {
+                        String msg = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+                        errors.add(msg);
+                        Log.e(TAG, "image read failed uri=" + uri + ": " + msg, t);
+                    }
+                }
+                runOnUiThread(new Runnable() {
+                    public void run() {
+                        processingImage = false;
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        if (!loaded.isEmpty()) {
+                            attachments.addAll(loaded);
+                            updateAttachUi();
+                            setStatus(Ui.COLOR_MUTED, "Прикреплено фото: " + attachments.size());
+                            Log.i(TAG, "attachments updated count=" + attachments.size());
+                        }
+                        if (!errors.isEmpty()) {
+                            Toast.makeText(SessionActivity.this, "Не удалось прикрепить фото: " + errors.get(0), Toast.LENGTH_LONG).show();
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private static String normalizeMime(String mime) {
+        if (mime == null) {
+            return "";
+        }
+        String m = mime.trim().toLowerCase();
+        int semi = m.indexOf(';');
+        if (semi >= 0) {
+            m = m.substring(0, semi).trim();
+        }
+        if ("image/jpg".equals(m)) {
+            m = "image/jpeg";
+        }
+        if ("image/jpeg".equals(m) || "image/png".equals(m) || "image/gif".equals(m) || "image/webp".equals(m)) {
+            return m;
+        }
+        return "";
+    }
+
+    private static String sniffImageMime(byte[] raw) {
+        if (raw == null) {
+            return "";
+        }
+        if (raw.length >= 3 && (raw[0] & 0xFF) == 0xFF && (raw[1] & 0xFF) == 0xD8 && (raw[2] & 0xFF) == 0xFF) {
+            return "image/jpeg";
+        }
+        if (raw.length >= 8 && (raw[0] & 0xFF) == 0x89 && raw[1] == 'P' && raw[2] == 'N' && raw[3] == 'G'
+                && raw[4] == 0x0D && raw[5] == 0x0A && raw[6] == 0x1A && raw[7] == 0x0A) {
+            return "image/png";
+        }
+        if (raw.length >= 6 && raw[0] == 'G' && raw[1] == 'I' && raw[2] == 'F' && raw[3] == '8'
+                && (raw[4] == '7' || raw[4] == '9') && raw[5] == 'a') {
+            return "image/gif";
+        }
+        if (raw.length >= 12 && raw[0] == 'R' && raw[1] == 'I' && raw[2] == 'F' && raw[3] == 'F'
+                && raw[8] == 'W' && raw[9] == 'E' && raw[10] == 'B' && raw[11] == 'P') {
+            return "image/webp";
+        }
+        return "";
+    }
+
+    private static String extForMime(String mime) {
+        if ("image/png".equals(mime)) {
+            return "png";
+        }
+        if ("image/gif".equals(mime)) {
+            return "gif";
+        }
+        if ("image/webp".equals(mime)) {
+            return "webp";
+        }
+        return "jpg";
+    }
+
+    private static String baseName(String name) {
+        int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+        return slash >= 0 ? name.substring(slash + 1) : name;
+    }
+
+    private PendingImage readImage(Uri uri) throws IOException {
+        ContentResolver cr = getContentResolver();
+        String name = null;
+        Cursor cursor = null;
+        try {
+            cursor = cr.query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null);
+            if (cursor != null && cursor.moveToFirst()) {
+                int idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0 && !cursor.isNull(idx)) {
+                    name = cursor.getString(idx);
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "display name query failed: " + t.getClass().getSimpleName());
+        } finally {
+            if (cursor != null) {
+                try {
+                    cursor.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        if (name == null || name.trim().length() == 0) {
+            name = "photo-" + System.currentTimeMillis();
+        }
+        name = baseName(name.trim());
+
+        // 1) Try to read the original bytes. Small JPEG/PNG/GIF/WebP files are
+        // sent untouched (screenshots keep crisp text); anything else is resized.
+        byte[] original = null;
+        try {
+            original = readUpTo(uri, MAX_KEEP_BYTES + 1);
+        } catch (Throwable t) {
+            Log.w(TAG, "original read failed, will try decoding: " + t.getClass().getSimpleName());
+        }
+        if (original != null && original.length > 0 && original.length <= MAX_KEEP_BYTES) {
+            String sniffed = sniffImageMime(original);
+            if (sniffed.length() > 0) {
+                PendingImage img = new PendingImage();
+                img.mime = sniffed;
+                img.name = name;
+                img.bytes = original.length;
+                img.base64 = Base64.encodeToString(original, Base64.NO_WRAP);
+                Log.i(TAG, "image kept original bytes=" + original.length);
+                return img;
+            }
+            Log.i(TAG, "image format is not kept as-is (sniffed=" + sniffed + "), converting");
+        }
+
+        // 2) Decode with downsampling, apply EXIF orientation, scale and compress to JPEG.
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        InputStream in = cr.openInputStream(uri);
+        if (in == null) {
+            throw new IOException("Пустой файл");
+        }
+        try {
+            BitmapFactory.decodeStream(in, null, bounds);
+        } finally {
+            try {
+                in.close();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            throw new IOException("Не удалось распознать изображение");
+        }
+        int maxSide = Math.max(bounds.outWidth, bounds.outHeight);
+        int sample = 1;
+        while (maxSide / sample > MAX_DIMENSION) {
+            sample *= 2;
+        }
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inSampleSize = sample;
+        Bitmap bitmap = null;
+        in = cr.openInputStream(uri);
+        if (in == null) {
+            throw new IOException("Пустой файл");
+        }
+        try {
+            bitmap = BitmapFactory.decodeStream(in, null, opts);
+        } finally {
+            try {
+                in.close();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (bitmap == null) {
+            throw new IOException("Не удалось декодировать изображение");
+        }
+        int orientation = ExifInterface.ORIENTATION_NORMAL;
+        try {
+            InputStream exifIn = cr.openInputStream(uri);
+            if (exifIn != null) {
+                try {
+                    ExifInterface exif = new ExifInterface(exifIn);
+                    orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+                } finally {
+                    try {
+                        exifIn.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "exif read failed: " + t.getClass().getSimpleName());
+        }
+        bitmap = applyOrientation(bitmap, orientation);
+        int w = bitmap.getWidth();
+        int h = bitmap.getHeight();
+        int side = Math.max(w, h);
+        if (side > MAX_DIMENSION) {
+            float scale = (float) MAX_DIMENSION / (float) side;
+            int nw = Math.max(1, Math.round(w * scale));
+            int nh = Math.max(1, Math.round(h * scale));
+            Bitmap scaled = Bitmap.createScaledBitmap(bitmap, nw, nh, true);
+            if (scaled != bitmap) {
+                bitmap.recycle();
+            }
+            bitmap = scaled;
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        if (!bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)) {
+            bitmap.recycle();
+            throw new IOException("Не удалось сжать изображение");
+        }
+        byte[] jpeg = out.toByteArray();
+        if (jpeg.length > JPEG_MAX_BYTES) {
+            out.reset();
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 65, out);
+            jpeg = out.toByteArray();
+        }
+        int outW = bitmap.getWidth();
+        int outH = bitmap.getHeight();
+        bitmap.recycle();
+
+        PendingImage img = new PendingImage();
+        img.mime = "image/jpeg";
+        int dot = name.lastIndexOf('.');
+        String stem = dot > 0 ? name.substring(0, dot) : name;
+        img.name = stem + ".jpg";
+        img.bytes = jpeg.length;
+        img.base64 = Base64.encodeToString(jpeg, Base64.NO_WRAP);
+        Log.i(TAG, "image converted size=" + outW + "x" + outH + " sample=" + sample
+                + " jpeg_bytes=" + jpeg.length + " orientation=" + orientation);
+        return img;
+    }
+
+    private static Bitmap applyOrientation(Bitmap bitmap, int orientation) {
+        Matrix m = new Matrix();
+        switch (orientation) {
+            case ExifInterface.ORIENTATION_ROTATE_90:
+                m.postRotate(90);
+                break;
+            case ExifInterface.ORIENTATION_ROTATE_180:
+                m.postRotate(180);
+                break;
+            case ExifInterface.ORIENTATION_ROTATE_270:
+                m.postRotate(270);
+                break;
+            case ExifInterface.ORIENTATION_FLIP_HORIZONTAL:
+                m.postScale(-1, 1);
+                break;
+            case ExifInterface.ORIENTATION_FLIP_VERTICAL:
+                m.postScale(1, -1);
+                break;
+            case ExifInterface.ORIENTATION_TRANSPOSE:
+                m.postRotate(90);
+                m.postScale(-1, 1);
+                break;
+            case ExifInterface.ORIENTATION_TRANSVERSE:
+                m.postRotate(270);
+                m.postScale(-1, 1);
+                break;
+            default:
+                return bitmap;
+        }
+        try {
+            Bitmap rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), m, true);
+            if (rotated != bitmap) {
+                bitmap.recycle();
+            }
+            return rotated;
+        } catch (Throwable t) {
+            Log.w(TAG, "orientation transform failed: " + t.getClass().getSimpleName());
+            return bitmap;
+        }
+    }
+
+    private byte[] readUpTo(Uri uri, int limit) throws IOException {
+        InputStream in = getContentResolver().openInputStream(uri);
+        if (in == null) {
+            throw new IOException("Пустой файл");
+        }
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[16 * 1024];
+            int total = 0;
+            int n;
+            while (total < limit && (n = in.read(buf, 0, Math.min(buf.length, limit - total))) > 0) {
+                out.write(buf, 0, n);
+                total += n;
+            }
+            return out.toByteArray();
+        } finally {
+            try {
+                in.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void updateAttachUi() {
+        if (attachRow == null) {
+            return;
+        }
+        if (attachments.isEmpty()) {
+            attachView.setText("");
+            attachRow.setVisibility(View.GONE);
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append(attachments.size() == 1 ? "Фото: " : "Фото (").append(attachments.size());
+        sb.append(attachments.size() == 1 ? " · " : "): ");
+        for (int i = 0; i < attachments.size(); i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(attachments.get(i).name);
+        }
+        attachView.setText(sb.toString());
+        attachRow.setVisibility(View.VISIBLE);
+    }
+
+    private void clearAttachments() {
+        if (attachments.isEmpty()) {
+            return;
+        }
+        Log.i(TAG, "attachments cleared count=" + attachments.size());
+        attachments.clear();
+        updateAttachUi();
     }
 
     @Override
@@ -993,38 +1543,77 @@ public class SessionActivity extends Activity {
     }
 
     // ---------------------------------------------------------- send/stop/perm
+    private void setSendingUi(boolean busy) {
+        sending = busy;
+        sendButton.setEnabled(!busy);
+        if (photoButton != null) {
+            photoButton.setEnabled(!busy);
+        }
+        if (clearAttachButton != null) {
+            clearAttachButton.setEnabled(!busy);
+        }
+    }
+
     private void sendPrompt() {
         if (sending) {
             return;
         }
-        String text = input.getText() == null ? "" : input.getText().toString().trim();
-        if (text.length() == 0) {
+        if (processingImage) {
+            Toast.makeText(this, "Фото ещё обрабатывается…", Toast.LENGTH_SHORT).show();
             return;
         }
-        sending = true;
-        sendButton.setEnabled(false);
-        setStatus(Ui.COLOR_MUTED, "Отправка…");
+        String text = input.getText() == null ? "" : input.getText().toString().trim();
+        if (text.length() == 0 && attachments.isEmpty()) {
+            return;
+        }
+        setSendingUi(true);
+        final int sentImages = attachments.size();
+        final int sentTextLen = text.length();
+        setStatus(Ui.COLOR_MUTED, sentImages > 0 ? "Отправка фото…" : "Отправка…");
         try {
             JSONObject body = new JSONObject();
             body.put("text", text);
+            if (!attachments.isEmpty()) {
+                JSONArray arr = new JSONArray();
+                StringBuilder logNames = new StringBuilder();
+                for (int i = 0; i < attachments.size(); i++) {
+                    PendingImage img = attachments.get(i);
+                    JSONObject o = new JSONObject();
+                    o.put("name", img.name);
+                    o.put("mime", img.mime);
+                    o.put("data", img.base64);
+                    arr.put(o);
+                    if (i > 0) {
+                        logNames.append(", ");
+                    }
+                    logNames.append(img.name).append(' ').append(img.mime).append(' ').append(img.bytes).append('B');
+                }
+                body.put("images", arr);
+                Log.i(TAG, "send sid=" + sid + " text_len=" + sentTextLen + " images=" + arr.length()
+                        + " [" + logNames + "]");
+            } else {
+                Log.i(TAG, "send sid=" + sid + " text_len=" + sentTextLen + " images=0");
+            }
             callApi("POST", "/api/m/session/" + ApiClient.urlEncode(sid) + "/send", body, new ApiCallback() {
                 public void onSuccess(JSONObject res) {
-                    sending = false;
-                    sendButton.setEnabled(true);
+                    setSendingUi(false);
                     input.setText("");
+                    attachments.clear();
+                    updateAttachUi();
+                    Log.i(TAG, "send ok sid=" + sid + " text_len=" + sentTextLen + " images=" + sentImages);
                     setStatus(Ui.COLOR_OK, "Отправлено. Агент отвечает…");
                     pollSoon(1200);
                 }
 
                 public void onError(ApiException e) {
-                    sending = false;
-                    sendButton.setEnabled(true);
+                    setSendingUi(false);
+                    Log.w(TAG, "send failed sid=" + sid + " status=" + e.status + " message=" + e.getMessage());
                     setStatus(Ui.COLOR_ERR, "Не отправлено: " + e.getMessage());
                 }
             });
         } catch (Throwable t) {
-            sending = false;
-            sendButton.setEnabled(true);
+            setSendingUi(false);
+            Log.e(TAG, "send error", t);
             setStatus(Ui.COLOR_ERR, "Не отправлено: " + t.getClass().getSimpleName());
         }
     }

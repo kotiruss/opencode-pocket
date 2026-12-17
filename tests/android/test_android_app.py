@@ -1,28 +1,86 @@
 """End-to-end UI tests for the OpenCode Pocket APK on Android 10.
 
 Driven by uiautomator2 + the local mock Pocket server (tests/android/mock_pocket.py).
-Screenshots are saved to %TEMP%/ui-tests/android by default (see conftest.py).
+Every step is logged to %TEMP%/ui-tests/android/run.log (see conftest.py);
+screenshots and failure dumps are saved next to it.
 """
 
+import base64
+import hashlib
+import random
+import struct
 import time
+import zlib
+
+from logging_util import get_logger, summarize_payload
+
+log = get_logger("tests")
+
+
+def _png(width, height, rows):
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows, 1))
+            + chunk(b"IEND", b""))
+
+
+def _make_png(width, height, rgb):
+    """Tiny valid RGB PNG built with the standard library (no Pillow needed)."""
+    rows = b"".join(b"\x00" + bytes(rgb) * width for _ in range(height))
+    return _png(width, height, rows)
+
+
+def _make_noisy_png(width, height, seed=7):
+    """Large RGB PNG with random pixels (compresses badly, > 1.5 MB)."""
+    rnd = random.Random(seed)
+    rows = b"".join(b"\x00" + rnd.randbytes(width * 3) for _ in range(height))
+    return _png(width, height, rows)
+
+
+def _jpeg_size(data):
+    """Width and height from the JPEG SOF marker."""
+    assert data[:2] == b"\xff\xd8", "not a JPEG"
+    i = 2
+    while i + 9 < len(data):
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        if marker in (0xC0, 0xC1, 0xC2):
+            height = struct.unpack(">H", data[i + 5:i + 7])[0]
+            width = struct.unpack(">H", data[i + 7:i + 9])[0]
+            return width, height
+        if marker == 0xFF:
+            i += 1
+            continue
+        if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+            i += 2
+            continue
+        seg_len = struct.unpack(">H", data[i + 2:i + 4])[0]
+        i += 2 + seg_len
+    raise AssertionError("JPEG SOF marker not found")
 
 
 def test_login_validation_and_success(pair_app):
     app = pair_app
 
     # Empty server address.
-    app.d(text="Войти").click()
+    app.tap_text("Войти")
     app.wait_text("Укажите адрес сервера Pocket.")
     app.shot("01_login_empty_server")
 
     # Server set, password empty.
     app.fill_pair(server=app.base_url)
-    app.d(text="Войти").click()
+    app.tap_text("Войти")
     app.wait_text("Введите пароль Pocket.")
 
     # Wrong password -> server error is shown, button works again.
     app.fill_pair(password="wrong-pass")
-    app.d(text="Войти").click()
+    app.tap_text("Войти")
     app.wait_text("Неверный пароль.", timeout=20)
     app.shot("01_login_wrong_password")
     assert app.mock.login_calls[-1]["password"] == "wrong-pass"
@@ -30,20 +88,25 @@ def test_login_validation_and_success(pair_app):
 
     # Correct password -> session list.
     app.fill_pair(password="test-pass")
-    app.d(text="Войти").click()
+    app.tap_text("Войти")
     app.wait_text("Сессии OpenCode", timeout=30)
     app.wait_lists_loaded()
     app.wait_text("Сессий: 3 · выполняется: 1")
     app.wait_text("★ Закреплённая сессия")
     assert app.mock.login_calls[-1]["password"] == "test-pass"
     app.shot("01_sessions_list")
+    log.info("login test finished: mock login calls=%d", len(app.mock.login_calls))
 
 
 def test_pinned_order_and_long_press_menu(app):
     app.login()
 
     # Pinned session is above active and idle ones; archived sessions are hidden.
-    assert app.top("★ Закреплённая сессия") < app.top("Активная сессия") < app.top("Старая сессия")
+    top_pinned = app.top("★ Закреплённая сессия")
+    top_active = app.top("Активная сессия")
+    top_idle = app.top("Старая сессия")
+    log.info("list order tops: pinned=%s active=%s idle=%s", top_pinned, top_active, top_idle)
+    assert top_pinned < top_active < top_idle
     assert not app.d(text="Архивная сессия").exists
 
     # Long-press an unpinned session: full action menu.
@@ -161,6 +224,7 @@ def test_rename_and_copy_id(app):
     app.wait_text("Переименовать сессию")
     edit = app.d(className="android.widget.EditText")
     edit.set_text("Новое имя сессии")
+    log.info("rename input set to %r", edit.get_text())
     app.wait_until(lambda: edit.get_text() == "Новое имя сессии", timeout=5,
                    what="rename input to contain the new title")
     app.shot("05_rename_dialog_filled")
@@ -224,7 +288,7 @@ def test_theme_toggle_persists(app):
     app.wait_text("Тёмная")
     app.shot("07_theme_light")
 
-    app.d(text="Тёмная").click()
+    app.tap_text("Тёмная")
     app.wait_text("Светлая", timeout=20)
     app.wait_text("Сессии OpenCode")
     app.wait_lists_loaded()
@@ -239,7 +303,7 @@ def test_theme_toggle_persists(app):
     app.shot("07_theme_dark_after_restart")
 
     # Back to light.
-    app.d(text="Светлая").click()
+    app.tap_text("Светлая")
     app.wait_text("Тёмная", timeout=20)
     app.wait_lists_loaded()
     app.shot("07_theme_back_light")
@@ -249,8 +313,10 @@ def test_update_check_reports_latest(app):
     app.login()
     # Let the automatic startup update check finish first.
     time.sleep(2.0)
+    log.info("mock requests so far: %s", summarize_payload(
+        [p for _m, p, _x in app.mock.requests], limit=600))
 
-    app.d(text="Обновить APK").click()
+    app.tap_text("Обновить APK")
     app.wait_text(f"Установлена последняя версия: {app.mock.installed_version}", timeout=25)
     app.wait_text("Обновить APK")
     assert any(path == "/api/m/app/update" for _m, path, _x in app.mock.requests)
@@ -262,7 +328,8 @@ def test_update_check_finds_new_version(app):
     time.sleep(2.0)  # let the automatic startup check finish
 
     app.mock.latest_version = "9.9.9"
-    app.d(text="Обновить APK").click()
+    log.info("mock latest_version switched to 9.9.9")
+    app.tap_text("Обновить APK")
     app.wait_text("Обновление приложения", timeout=25)
     app.wait_text_contains("Доступна версия 9.9.9")
     app.wait_text_contains(f"у вас {app.mock.installed_version}")
@@ -275,21 +342,22 @@ def test_open_session_and_create(app):
     app.login()
 
     # Open an existing session: chat items are rendered.
-    app.wait_text("Активная сессия").click()
+    app.tap_text("Активная сессия")
     app.wait_text("Привет, агент!", timeout=25)
     app.wait_text_contains("Готово. Проверяю тестовую среду.")
     app.shot("09_session_chat")
 
     app.d.press("back")
+    log.info("pressed back")
     app.wait_text("Сессии OpenCode")
     app.wait_lists_loaded()
 
     # New session: pick a project folder, session is created and opened.
-    app.d(text="Новая").click()
+    app.tap_text("Новая")
     app.wait_text("Новая сессия: папка")
     app.wait_text("D:\\projects\\demo")
     app.shot("09_pick_project")
-    app.d(text="D:\\projects\\demo").click()
+    app.tap_text("D:\\projects\\demo")
     action = app.wait_action("create")
     assert action[0] == "create" and action[2] == "D:\\projects\\demo"
     app.wait_text("Новая сессия", timeout=25)
@@ -297,5 +365,204 @@ def test_open_session_and_create(app):
     app.shot("09_new_session")
 
     app.d.press("back")
+    log.info("pressed back")
     app.wait_text("Сессии OpenCode")
     app.wait_text("Новая сессия")
+
+
+def _pick_from_downloads(app, name="pocket_photo_test"):
+    """Walks the system DocumentsUI picker: Show roots -> Downloads -> file.
+
+    Files in the picker grid have no text, only a content-desc like
+    "pocket_photo_test.png, 180 B, 6:19 PM".
+    """
+    app.tap_desc("Show roots", timeout=30)
+    app.wait_text("Open from", timeout=10)
+    time.sleep(0.4)
+    app.tap_text("Downloads", timeout=15)
+    # Sometimes (seen on the Android 10 emulator under load) the root switches
+    # to Downloads but the navigation drawer stays open. A tap on the scrim
+    # to the right of the drawer closes it; grid item taps would hit the drawer.
+    if app.d(text="Open from").exists:
+        log.info("picker drawer still open after choosing Downloads; tapping scrim")
+        app.d.click(444, 700)
+    app.wait_until(lambda: not app.d(text="Open from").exists, timeout=10,
+                   what="picker drawer to close after choosing Downloads")
+    for attempt in range(1, 4):
+        app.tap_desc_contains(name, timeout=30)
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if not app.d(description="Show roots").exists:
+                log.info("system picker returned after attempt %d", attempt)
+                return
+            time.sleep(0.2)
+        log.warning("picker still open after tap attempt %d; screen: %s",
+                    attempt, app.screen_texts()[:800])
+    raise AssertionError(f"System picker did not return after selecting {name!r}")
+
+
+def test_send_photo_from_gallery(app):
+    """Attach a gallery image, send it with text and then photo-only."""
+    png = _make_png(96, 64, (220, 60, 40))
+    remote = "/sdcard/Download/pocket_photo_test.png"
+    local = app.shots_dir / "pocket_photo_test.png"
+    local.write_bytes(png)
+    app.adb.shell(["mkdir", "-p", "/sdcard/Download"])
+    app.adb.shell(["rm", "-f", "/sdcard/Pictures/pocket_photo_test.png"])
+    app.adb.push(str(local), remote)
+    scan = app.adb.shell([
+        "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+        "-d", "file://" + remote,
+    ])
+    log.info("pushed test photo %s (%d bytes, sha256=%s); scan: %s",
+             remote, len(png), hashlib.sha256(png).hexdigest()[:12], " ".join((scan or "").split())[:200])
+    time.sleep(1.5)
+
+    app.login()
+    app.tap_text("Активная сессия")
+    app.wait_text("Привет, агент!", timeout=25)
+    app.shot("10_session_before_photo")
+
+    # "Фото" opens a small chooser; cancel closes it without changes.
+    app.tap_text("Фото")
+    app.wait_text("Прикрепить фото")
+    assert app.d(text="Выбрать из галереи").exists
+    assert app.d(text="Сделать фото").exists
+    app.shot("10_photo_menu")
+    app.tap_button("Отмена")
+    app.wait_gone("Прикрепить фото")
+
+    # Pick the pushed image through the system picker (DocumentsUI).
+    app.tap_text("Фото")
+    app.wait_text("Прикрепить фото")
+    app.tap_text("Выбрать из галереи")
+    log.info("waiting for system picker with %s", remote)
+    _pick_from_downloads(app)
+    app.wait_text_contains("Фото: 1", timeout=30)
+    app.wait_text_contains("pocket_photo_test.png", timeout=15)
+    log.info("screen after picking: %s", app.screen_texts()[:600])
+    app.shot("10_photo_attached")
+
+    app.type_message("Что на этом фото?")
+    app.shot("10_photo_ready_to_send")
+    app.tap_text("Отправить")
+    action = app.wait_action("send")
+    log.info("send action recorded: %s", summarize_payload(action, limit=800))
+    assert action[1] == "ses_active"
+    assert action[2] == "Что на этом фото?"
+    assert action[3][0]["name"] == "pocket_photo_test.png"
+    assert action[3][0]["mime"] == "image/png"
+    assert action[3][0]["bytes"] == len(png)
+    assert action[3][0]["sha256"] == hashlib.sha256(png).hexdigest()[:8]
+    sent = app.mock.last_send
+    assert sent["sid"] == "ses_active" and sent["text"] == "Что на этом фото?"
+    assert len(sent["images"]) == 1
+    img = sent["images"][0]
+    assert img["name"] == "pocket_photo_test.png" and img["mime"] == "image/png"
+    assert base64.b64decode(img["base64"]) == png
+    app.wait_gone_contains("Фото: 1")
+    app.wait_until(lambda: app.message_input_text() == "", timeout=10,
+                   what="message input to be cleared after send")
+    app.wait_text_contains("[вложений: 1]", timeout=15)
+    app.shot("10_photo_sent")
+
+    # Device logcat proves the app's own logging works for the whole pipeline.
+    lines = app.shell(["logcat", "-d", "-v", "time", "-s", "PocketSession:V", "PocketApi:V"])
+    tail = "\n".join(lines.splitlines()[-25:])
+    log.info("app logcat after photo send:\n%s", tail)
+    assert "image kept original bytes=" in lines
+    assert "image ready name=pocket_photo_test.png mime=image/png" in lines
+    assert "send sid=ses_active text_len=17 images=1 [pocket_photo_test.png image/png" in lines
+    assert "POST /api/m/session/ses_active/send -> 200" in lines
+    assert "send ok sid=ses_active text_len=17 images=1" in lines
+
+    # Attach again, remove it with "Убрать", attach again and send photo without text.
+    app.tap_text("Фото")
+    app.wait_text("Прикрепить фото")
+    app.tap_text("Выбрать из галереи")
+    _pick_from_downloads(app)
+    app.wait_text_contains("Фото: 1", timeout=30)
+    app.tap_text("Убрать")
+    app.wait_gone_contains("Фото: 1")
+    log.info("attachment removed; screen: %s", app.screen_texts()[:500])
+
+    app.tap_text("Фото")
+    app.wait_text("Прикрепить фото")
+    app.tap_text("Выбрать из галереи")
+    _pick_from_downloads(app)
+    app.wait_text_contains("Фото: 1", timeout=30)
+    before = len([a for a in app.mock.actions if a[0] == "send"])
+    app.tap_text("Отправить")
+    app.wait_until(lambda: len([a for a in app.mock.actions if a[0] == "send"]) > before,
+                   timeout=20, what="second send action")
+    second = app.mock.last_send
+    log.info("second send: text=%r images=%d", second["text"], len(second["images"]))
+    assert second["text"] == ""
+    assert len(second["images"]) == 1
+    assert base64.b64decode(second["images"][0]["base64"]) == png
+    app.wait_gone_contains("Фото: 1")
+    app.wait_until(lambda: app.message_input_text() == "", timeout=10,
+                   what="message input to stay empty")
+    app.wait_text_contains("Что на этом фото?", timeout=15)
+    app.shot("10_photo_only_sent")
+
+
+def test_send_large_photo_is_compressed(app):
+    """A big noisy PNG is downsampled to <= 1600 px and sent as JPEG."""
+    png = _make_noisy_png(1800, 1200)
+    log.info("generated large test PNG: %d bytes", len(png))
+    assert len(png) > 3 * 1024 * 1024, "noisy PNG should exceed the 1.5 MB keep-as-is limit"
+    remote = "/sdcard/Download/pocket_big_photo.png"
+    local = app.shots_dir / "pocket_big_photo.png"
+    local.write_bytes(png)
+    app.adb.shell(["mkdir", "-p", "/sdcard/Download"])
+    app.adb.shell(["rm", "-f", remote])
+    app.adb.push(str(local), remote)
+    scan = app.adb.shell([
+        "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+        "-d", "file://" + remote,
+    ])
+    log.info("pushed large photo %s (%d bytes); scan: %s", remote, len(png),
+             " ".join((scan or "").split())[:200])
+    time.sleep(2.0)
+
+    app.login()
+    app.tap_text("Активная сессия")
+    app.wait_text("Привет, агент!", timeout=25)
+
+    app.tap_text("Фото")
+    app.wait_text("Прикрепить фото")
+    app.tap_text("Выбрать из галереи")
+    _pick_from_downloads(app, "pocket_big_photo")
+    app.wait_text_contains("Фото: 1", timeout=90)
+    app.wait_text_contains("pocket_big_photo.jpg", timeout=15)
+    app.shot("11_large_photo_attached")
+
+    app.tap_text("Отправить")
+    app.wait_action("send", timeout=30)
+    sent = app.mock.last_send
+    assert sent["text"] == "" and len(sent["images"]) == 1
+    img = sent["images"][0]
+    raw = base64.b64decode(img["base64"])
+    log.info("large photo received by mock: name=%s mime=%s bytes=%d (original %d bytes)",
+             img["name"], img["mime"], len(raw), len(png))
+    assert img["name"] == "pocket_big_photo.jpg"
+    assert img["mime"] == "image/jpeg"
+    assert raw[:2] == b"\xff\xd8"
+    width, height = _jpeg_size(raw)
+    log.info("compressed JPEG dimensions: %dx%d", width, height)
+    assert max(width, height) <= 1600
+    assert max(width, height) >= 800
+    assert abs((width / height) - 1.5) < 0.05
+    assert len(raw) <= 2.5 * 1024 * 1024
+    assert len(raw) < len(png) // 2
+
+    lines = app.shell(["logcat", "-d", "-v", "time", "-s", "PocketSession:V", "PocketApi:V"])
+    tail = "\n".join(lines.splitlines()[-20:])
+    log.info("app logcat after large photo send:\n%s", tail)
+    assert "image converted size=" in lines
+    assert "image ready name=pocket_big_photo.jpg mime=image/jpeg" in lines
+    assert "send ok sid=ses_active text_len=0 images=1" in lines
+    app.wait_gone_contains("Фото: 1", timeout=15)
+    app.wait_text_contains("[вложений: 1]", timeout=15)
+    app.shot("11_large_photo_sent")

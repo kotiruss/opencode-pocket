@@ -13,6 +13,8 @@ import java.net.URL;
 import java.net.UnknownHostException;
 import java.nio.charset.Charset;
 
+import android.util.Log;
+
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLSocketFactory;
@@ -21,6 +23,7 @@ import org.json.JSONObject;
 
 /** Minimal JSON client for the Pocket mobile API (java.net + org.json only). */
 final class ApiClient {
+    private static final String TAG = "PocketApi";
     private static final Charset UTF8 = Charset.forName("UTF-8");
     private static final int CONNECT_TIMEOUT_MS = 20000;
     private static final int READ_TIMEOUT_MS = 60000;
@@ -134,28 +137,42 @@ final class ApiClient {
                 }
             }
             if (status >= 200 && status < 300) {
+                if (!"GET".equals(method)) {
+                    Log.i(TAG, method + " " + path + " -> " + status + " (" + (text == null ? 0 : text.length()) + " chars)");
+                }
                 return json == null ? new JSONObject() : json;
             }
             String message = "HTTP " + status;
             if (json != null && json.optString("error", "").length() > 0) {
                 message = json.optString("error");
             }
+            Log.w(TAG, method + " " + path + " -> " + status + " " + message);
             throw new ApiException(status, message);
         } catch (ApiException e) {
             throw e;
         } catch (UnknownHostException e) {
-            throw new ApiException(0, "Сервер не найден (нет DNS или интернета): " + friendlyHost(baseUrl));
+            String msg = "Сервер не найден (нет DNS или интернета): " + friendlyHost(baseUrl);
+            Log.w(TAG, method + " " + path + " failed: " + msg);
+            throw new ApiException(0, msg);
         } catch (SocketTimeoutException e) {
-            throw new ApiException(0, "Сервер не ответил вовремя. Проверьте, что ПК включён и туннель запущен.");
+            String msg = "Сервер не ответил вовремя. Проверьте, что ПК включён и туннель запущен.";
+            Log.w(TAG, method + " " + path + " failed: " + msg);
+            throw new ApiException(0, msg);
         } catch (SSLException e) {
-            throw new ApiException(0, "Ошибка защищённого соединения (TLS): " + e.getClass().getSimpleName()
-                    + ". Возможно, Android слишком старый для этого шифрования.");
+            String msg = "Ошибка защищённого соединения (TLS): " + e.getClass().getSimpleName()
+                    + ". Возможно, Android слишком старый для этого шифрования.";
+            Log.w(TAG, method + " " + path + " failed: " + msg);
+            throw new ApiException(0, msg);
         } catch (IOException e) {
-            throw new ApiException(0, "Нет связи с сервером: " + e.getClass().getSimpleName()
-                    + (e.getMessage() == null ? "" : " (" + e.getMessage() + ")"));
+            String msg = "Нет связи с сервером: " + e.getClass().getSimpleName()
+                    + (e.getMessage() == null ? "" : " (" + e.getMessage() + ")");
+            Log.w(TAG, method + " " + path + " failed: " + msg);
+            throw new ApiException(0, msg);
         } catch (Throwable e) {
-            throw new ApiException(0, "Ошибка запроса: " + e.getClass().getSimpleName()
-                    + (e.getMessage() == null ? "" : " (" + e.getMessage() + ")"));
+            String msg = "Ошибка запроса: " + e.getClass().getSimpleName()
+                    + (e.getMessage() == null ? "" : " (" + e.getMessage() + ")");
+            Log.w(TAG, method + " " + path + " failed: " + msg);
+            throw new ApiException(0, msg);
         } finally {
             if (conn != null) {
                 try {

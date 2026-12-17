@@ -1,5 +1,7 @@
 """Self-tests for the mock Pocket server (no Android device required)."""
 
+import base64
+import hashlib
 import json
 import urllib.error
 import urllib.request
@@ -118,11 +120,78 @@ def test_create_session_and_projects(server):
     assert detail["session"]["title"] == "Новая сессия"
 
 
+def test_send_text_and_images(server):
+    base = f"http://127.0.0.1:{server.port}"
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
+    png_b64 = base64.b64encode(png).decode("ascii")
+
+    # Text only.
+    status, body = call(base, "POST", "/api/m/session/ses_active/send", {"text": "  привет  "})
+    assert status == 200 and body == {"ok": True, "images": 0}
+    assert server.last_send == {"sid": "ses_active", "text": "привет", "images": []}
+    assert server.find_action("send") == ("send", "ses_active", "привет", [])
+
+    # Text + image: the mock records a sanitized summary and keeps raw bytes.
+    status, body = call(base, "POST", "/api/m/session/ses_active/send", {
+        "text": "что на фото?",
+        "images": [{"name": "  C:\\Users\\me\\shot 1.PNG ", "mime": "IMAGE/PNG", "data": png_b64}],
+    })
+    assert status == 200 and body == {"ok": True, "images": 1}
+    sent = server.last_send
+    assert sent["text"] == "что на фото?"
+    img = sent["images"][0]
+    assert img["name"] == "shot 1.PNG" and img["mime"] == "image/png"
+    assert img["bytes"] == len(png) and img["sha256"] == hashlib.sha256(png).hexdigest()
+    assert base64.b64decode(img["base64"]) == png
+    summary = [a for a in server.actions if a[0] == "send"][-1][3]
+    assert summary == [{"name": "shot 1.PNG", "mime": "image/png", "bytes": len(png),
+                        "sha256": hashlib.sha256(png).hexdigest()[:8]}]
+    # The chat detail shows the new user message with the attachment counter.
+    _s, detail = call(base, "GET", "/api/m/session/ses_active")
+    last = detail["items"][-1]
+    assert last["kind"] == "user" and last["text"] == "что на фото?\n[вложений: 1]"
+
+    # Photo without text; image/jpg alias and fallback file name.
+    jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 16
+    status, body = call(base, "POST", "/api/m/session/ses_active/send", {
+        "text": "", "images": [{"mime": "image/jpg", "data": base64.b64encode(jpeg).decode("ascii")}],
+    })
+    assert status == 200 and body["images"] == 1
+    img = server.last_send["images"][0]
+    assert img["name"] == "photo-1.jpg" and img["mime"] == "image/jpeg"
+    assert base64.b64decode(img["base64"]) == jpeg
+
+
+def test_send_rejects_bad_input(server):
+    base = f"http://127.0.0.1:{server.port}"
+    png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 4).decode("ascii")
+    good = {"name": "a.png", "mime": "image/png", "data": png_b64}
+    bad_cases = [
+        {"text": "   "},
+        {"text": "x", "images": "nope"},
+        {"text": "x", "images": [123]},
+        {"text": "x", "images": [good] * 5},
+        {"text": "x", "images": [{**good, "mime": "image/svg+xml"}]},
+        {"text": "x", "images": [{**good, "data": "!!!not-base64!!!"}]},
+        {"text": "x", "images": [{**good, "data": ""}]},
+        {"text": "x" * 20001, "images": [good]},
+    ]
+    for bad in bad_cases:
+        status, body = call(base, "POST", "/api/m/session/ses_active/send", bad)
+        assert status == 400, (bad, body)
+        assert body.get("error")
+    assert server.last_send is None
+    assert server.find_action("send") is None
+
+    status, _ = call(base, "POST", "/api/m/session/ses_missing/send", {"text": "x"})
+    assert status == 404
+
+
 def test_update_check_reports_installed_version_by_default(server):
     base = f"http://127.0.0.1:{server.port}"
     status, body = call(base, "GET", "/api/m/app/update")
     assert status == 200
-    assert body["latest_version"] == "0.3.3"
+    assert body["latest_version"] == "0.3.4"
     assert body["download"] == "/api/m/app/download"
     status, _ = call(base, "GET", "/api/m/app/download")
     assert status == 404

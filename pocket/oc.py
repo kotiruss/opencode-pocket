@@ -192,11 +192,16 @@ class OpenCodeClient:
         resp = self._request("POST", "/api/session", body=body)
         return (resp or {}).get("data") or {}
 
-    def send_prompt(self, sid: str, text: str) -> dict:
+    def send_prompt(self, sid: str, text: str, files: list[dict] | None = None) -> dict:
+        """Send a user message. `files` are OpenCode prompt attachments
+        (``[{"uri": "data:<mime>;base64,...", "name": "photo.jpg"}]``)."""
+        body: dict = {"text": text}
+        if files:
+            body["files"] = files
         resp = self._request(
             "POST",
             "/api/session/" + urllib.parse.quote(sid, safe="") + "/prompt",
-            body={"text": text},
+            body=body,
         )
         return (resp or {}).get("data") or {}
 

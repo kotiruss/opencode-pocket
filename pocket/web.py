@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import math
 import re
@@ -18,6 +20,11 @@ from .store import Store
 
 SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 MAX_BODY = 100_000
+# POST /api/m/session/<id>/send may carry base64 photos (see _parse_images).
+MAX_SEND_BODY = 28 * 1024 * 1024
+MAX_IMAGES = 4
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+IMAGE_MIMES = ("image/jpeg", "image/png", "image/gif", "image/webp")
 PROMPT_MAX = 20_000
 MSG_LIMIT = 12
 SESSIONS_LIMIT = 30
@@ -27,6 +34,81 @@ _FORM_FIELD_KEYS = (
     "pattern", "placeholder", "default", "options", "custom", "minimum", "maximum",
     "minItems", "maxItems", "url",
 )
+
+
+def _normalize_image_mime(value) -> str:
+    mime = str(value or "").strip().lower().split(";")[0].strip()
+    if mime == "image/jpg":
+        mime = "image/jpeg"
+    if mime == "image/x-png":
+        mime = "image/png"
+    return mime if mime in IMAGE_MIMES else ""
+
+
+def _image_magic_ok(mime: str, raw: bytes) -> bool:
+    if mime == "image/jpeg":
+        return raw[:3] == b"\xff\xd8\xff"
+    if mime == "image/png":
+        return raw[:8] == b"\x89PNG\r\n\x1a\n"
+    if mime == "image/gif":
+        return raw[:6] in (b"GIF87a", b"GIF89a")
+    if mime == "image/webp":
+        return raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+    return False
+
+
+def _clean_image_name(value, index: int, mime: str) -> str:
+    name = str(value or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(ch for ch in name if ch.isprintable() and ch not in "\r\n\t\"'<>|")
+    name = " ".join(name.split())[:120].strip(". ")
+    if not name:
+        ext = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}[mime]
+        name = f"photo-{index}.{ext}"
+    return name
+
+
+def _parse_images(raw_images):
+    """Validate mobile API photos -> (OpenCode files, log summary, error message)."""
+    if raw_images is None:
+        return [], [], None
+    if not isinstance(raw_images, list):
+        return [], [], "Некорректный список изображений"
+    if len(raw_images) > MAX_IMAGES:
+        return [], [], f"Слишком много изображений (максимум {MAX_IMAGES})"
+    files: list[dict] = []
+    summary: list[dict] = []
+    max_b64 = ((MAX_IMAGE_BYTES + 2) // 3) * 4 + 8
+    for index, item in enumerate(raw_images):
+        if not isinstance(item, dict):
+            return [], [], "Некорректное изображение"
+        mime = _normalize_image_mime(item.get("mime"))
+        if not mime:
+            return [], [], "Неподдерживаемый формат изображения. Можно JPEG, PNG, GIF или WebP."
+        raw_data = item.get("data")
+        if not isinstance(raw_data, str):
+            return [], [], "Некорректные данные изображения"
+        b64 = "".join(raw_data.split())
+        if not b64:
+            return [], [], "Пустое изображение"
+        if len(b64) > max_b64:
+            return [], [], f"Изображение слишком большое (максимум {MAX_IMAGE_BYTES // (1024 * 1024)} МБ)"
+        try:
+            raw = base64.b64decode(b64, validate=True)
+        except (binascii.Error, ValueError):
+            return [], [], "Некорректные данные изображения"
+        if not raw:
+            return [], [], "Пустое изображение"
+        if len(raw) > MAX_IMAGE_BYTES:
+            return [], [], f"Изображение слишком большое (максимум {MAX_IMAGE_BYTES // (1024 * 1024)} МБ)"
+        if not _image_magic_ok(mime, raw):
+            return [], [], "Содержимое изображения не совпадает с форматом."
+        name = _clean_image_name(item.get("name"), index + 1, mime)
+        files.append({
+            "uri": f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}",
+            "name": name,
+        })
+        summary.append({"name": name, "mime": mime, "bytes": len(raw), "b64_bytes": len(b64)})
+    return files, summary, None
 
 
 def _clean_form_value(value):
@@ -242,6 +324,14 @@ class PocketHandler(BaseHTTPRequestHandler):
     def _redirect(self, location: str, cookies: list[str] | None = None, status: int = 303) -> None:
         self._send(status, b"", content_type=None, cookies=cookies, location=location)
 
+    def _log_api(self, message: str) -> None:
+        """Structured log line for mobile API actions (never includes photo bytes)."""
+        try:
+            sys.stderr.write(f"[pocket-api] {self._client_ip()} {message}\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+
     def _read_form(self) -> dict[str, str] | None:
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -262,12 +352,13 @@ class PocketHandler(BaseHTTPRequestHandler):
             return None
         return {k: v[0] for k, v in parsed.items()}
 
-    def _read_json(self) -> dict | None:
+    def _read_json(self, max_bytes: int = MAX_BODY) -> dict | None:
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
-        if length < 0 or length > MAX_BODY:
+        if length < 0 or length > max_bytes:
+            self._log_api(f"json rejected: content-length={length} limit={max_bytes} path={urllib.parse.urlsplit(self.path or '').path}")
             self._json(413, {"error": "too large"})
             return None
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -806,7 +897,7 @@ class PocketHandler(BaseHTTPRequestHandler):
                     self._json(200, {"ok": True})
                     return
                 if method == "POST":
-                    data = self._read_json()
+                    data = self._read_json(max_bytes=MAX_SEND_BODY if action == "send" else MAX_BODY)
                     if data is None:
                         return
                     if action == "pin":
@@ -844,14 +935,38 @@ class PocketHandler(BaseHTTPRequestHandler):
                         return
                     if action == "send":
                         text = str(data.get("text") or "").strip()
-                        if not text:
+                        files, image_summary, image_error = _parse_images(data.get("images"))
+                        if image_error:
+                            self._log_api(f"send rejected sid={sid} text_len={len(text)} error={image_error!r}")
+                            self._json(400, {"error": image_error})
+                            return
+                        if not text and not files:
                             self._json(400, {"error": "Пустое сообщение"})
                             return
                         if len(text) > PROMPT_MAX:
                             self._json(400, {"error": f"Слишком длинное сообщение (максимум {PROMPT_MAX} символов)"})
                             return
-                        oc.send_prompt(sid, text)
-                        self._json(200, {"ok": True})
+                        started = time.monotonic()
+                        try:
+                            if files:
+                                oc.send_prompt(sid, text, files)
+                            else:
+                                oc.send_prompt(sid, text)
+                        except OCError as exc:
+                            self._log_api(f"send failed sid={sid} text_len={len(text)} images={len(files)} error={exc}")
+                            raise
+                        elapsed_ms = int((time.monotonic() - started) * 1000)
+                        if files:
+                            desc = ", ".join(
+                                f"{item['name']} {item['mime']} {item['bytes']}B (b64 {item['b64_bytes']}B)"
+                                for item in image_summary
+                            )
+                            self._log_api(
+                                f"send ok sid={sid} text_len={len(text)} images={len(files)} [{desc}] {elapsed_ms}ms"
+                            )
+                        else:
+                            self._log_api(f"send ok sid={sid} text_len={len(text)} images=0 {elapsed_ms}ms")
+                        self._json(200, {"ok": True, "images": len(files)})
                         return
                     if action == "interrupt":
                         res = oc.interrupt(sid)

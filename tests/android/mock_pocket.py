@@ -11,16 +11,27 @@ Run standalone (for manual testing on an emulator or a real phone):
 """
 
 import argparse
+import base64
+import binascii
 import hashlib
 import json
+import logging
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+from logging_util import LOGGER_NAME, artifacts_dir, configure_logging, get_logger, short_hash, summarize_payload
+
+log = get_logger("mock")
+
 DEFAULT_PASSWORD = "test-pass"
+MAX_IMAGES = 4
+PROMPT_MAX = 20000
+IMAGE_MIMES = ("image/jpeg", "image/png", "image/gif", "image/webp")
 TOKEN = "test-token-0123456789"
-INSTALLED_VERSION = "0.3.3"
+INSTALLED_VERSION = "0.3.4"
 SID_RE = r"^[A-Za-z0-9_-]+$"
 APK_PACKAGE = "com.opencode.pocket"
 
@@ -125,6 +136,8 @@ class MockPocket:
         self.update_check_delay = update_check_delay
         self.lock = threading.Lock()
         self.sessions = initial_sessions()
+        self.session_items = {}
+        self.last_send = None
         self.login_calls = []
         self.actions = []
         self.requests = []
@@ -158,10 +171,13 @@ class MockPocket:
     def reset(self):
         with self.lock:
             self.sessions = initial_sessions()
+            self.session_items = {}
+            self.last_send = None
             self.login_calls.clear()
             self.actions.clear()
             self.requests.clear()
             self._next_id = 1
+        log.debug("mock state reset")
 
     def session(self, sid):
         with self.lock:
@@ -220,16 +236,19 @@ class MockPocket:
             s = next((x for x in self.sessions if x["id"] == sid), None)
             if s is None:
                 return None
-            detail = {
-                "session": self._public(s),
-                "permissions": [],
-                "forms": [],
-                "items": [
+            items = self.session_items.get(sid)
+            if items is None:
+                items = [
                     {"id": "u:m1", "kind": "user", "who": "Вы", "time": "10:00",
                      "text": "Привет, агент!", "status": ""},
                     {"id": "a:m2:text:0", "kind": "assistant", "who": "Агент", "time": "10:00",
                      "text": "Готово. Проверяю тестовую среду.", "status": ""},
-                ],
+                ]
+            detail = {
+                "session": self._public(s),
+                "permissions": [],
+                "forms": [],
+                "items": list(items),
                 "full": False,
             }
             detail["session"]["model"] = s.get("model", "")
@@ -249,7 +268,7 @@ class MockPocket:
             "sha256": sha,
             "page_url": f"https://github.com/kotiruss/opencode-pocket/releases/tag/v{self.latest_version}",
             "download": "/api/m/app/download",
-            "server_version": "0.5.3",
+            "server_version": "0.5.4",
         }
 
     def _apk_bytes(self):
@@ -271,6 +290,10 @@ class _MockHandler(BaseHTTPRequestHandler):
               extra_headers=None):
         if raw is None:
             raw = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+            body_desc = summarize_payload(payload or {})
+        else:
+            body_desc = f"<binary {len(raw)} bytes>"
+        log.info("HTTP %s %s -> %s %s", self.command, self.path, status, body_desc)
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
@@ -330,8 +353,10 @@ class _MockHandler(BaseHTTPRequestHandler):
             with self.mock.lock:
                 self.mock.login_calls.append({"password": password, "name": data.get("name") or ""})
             if password != self.mock.password:
+                log.info("login rejected name=%r password_len=%d", data.get("name"), len(password))
                 self._error(401, "Неверный пароль.")
                 return
+            log.info("login ok name=%r", data.get("name"))
             self._send(200, {
                 "ok": True, "token": TOKEN, "sid": "test-sid",
                 "name": data.get("name") or "Test phone", "expires_days": 30,
@@ -385,6 +410,7 @@ class _MockHandler(BaseHTTPRequestHandler):
                     "tokens_text": "",
                 })
                 self.mock.actions.append(("create", sid, directory))
+            log.info("action create sid=%s dir=%r", sid, directory)
             self._send(200, {"ok": True, "id": sid})
             return
 
@@ -464,21 +490,25 @@ class _MockHandler(BaseHTTPRequestHandler):
             with mock.lock:
                 s["pinned"] = True
                 mock.actions.append(("pin", sid))
+            log.info("action pin sid=%s", sid)
             self._send(200, {"ok": True, "pinned": True})
         elif action == "unpin":
             with mock.lock:
                 s["pinned"] = False
                 mock.actions.append(("unpin", sid))
+            log.info("action unpin sid=%s", sid)
             self._send(200, {"ok": True, "pinned": False})
         elif action == "archive":
             with mock.lock:
                 s["archived"] = True
                 mock.actions.append(("archive", sid))
+            log.info("action archive sid=%s", sid)
             self._send(200, {"ok": True, "archived": True})
         elif action == "restore":
             with mock.lock:
                 s["archived"] = False
                 mock.actions.append(("restore", sid))
+            log.info("action restore sid=%s", sid)
             self._send(200, {"ok": True, "archived": False})
         elif action == "rename":
             raw_title = data.get("title")
@@ -487,14 +517,101 @@ class _MockHandler(BaseHTTPRequestHandler):
                 return
             title = " ".join(raw_title.split())[:200]
             if not title:
+                log.info("action rename rejected sid=%s: empty title", sid)
                 self._error(400, "Пустое название")
                 return
             with mock.lock:
                 s["title"] = title
                 mock.actions.append(("rename", sid, title))
+            log.info("action rename sid=%s title=%r", sid, title)
             self._send(200, {"ok": True, "title": title})
+        elif action == "send":
+            self._send_message(sid, data)
         else:
             self._error(404, "not found")
+
+    def _send_message(self, sid, data):
+        mock = self.mock
+        text = str(data.get("text") or "").strip()
+        raw_images = data.get("images")
+        if raw_images is None:
+            raw_images = []
+        if not isinstance(raw_images, list):
+            log.info("action send rejected sid=%s: images is not a list", sid)
+            self._error(400, "Некорректный список изображений")
+            return
+        if len(raw_images) > MAX_IMAGES:
+            log.info("action send rejected sid=%s: too many images (%d)", sid, len(raw_images))
+            self._error(400, f"Слишком много изображений (максимум {MAX_IMAGES})")
+            return
+        images = []
+        for index, item in enumerate(raw_images):
+            if not isinstance(item, dict):
+                self._error(400, "Некорректное изображение")
+                return
+            mime = str(item.get("mime") or "").strip().lower().split(";")[0].strip()
+            if mime == "image/jpg":
+                mime = "image/jpeg"
+            if mime not in IMAGE_MIMES:
+                self._error(400, "Неподдерживаемый формат изображения. Можно JPEG, PNG, GIF или WebP.")
+                return
+            b64 = "".join(str(item.get("data") or "").split())
+            if not b64:
+                self._error(400, "Пустое изображение")
+                return
+            max_b64 = ((10 * 1024 * 1024 + 2) // 3) * 4 + 8
+            if len(b64) > max_b64:
+                self._error(400, "Изображение слишком большое (максимум 10 МБ)")
+                return
+            try:
+                raw = base64.b64decode(b64, validate=True)
+            except (binascii.Error, ValueError):
+                self._error(400, "Некорректные данные изображения")
+                return
+            if not raw:
+                self._error(400, "Пустое изображение")
+                return
+            name = str(item.get("name") or "").strip().replace("\\", "/").rsplit("/", 1)[-1][:120]
+            if not name:
+                name = f"photo-{index + 1}." + {"image/jpeg": "jpg", "image/png": "png",
+                                                 "image/gif": "gif", "image/webp": "webp"}[mime]
+            images.append({
+                "name": name,
+                "mime": mime,
+                "base64": b64,
+                "bytes": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            })
+        if not text and not images:
+            log.info("action send rejected sid=%s: empty message", sid)
+            self._error(400, "Пустое сообщение")
+            return
+        if len(text) > PROMPT_MAX:
+            log.info("action send rejected sid=%s: text too long (%d)", sid, len(text))
+            self._error(400, f"Слишком длинное сообщение (максимум {PROMPT_MAX} символов)")
+            return
+        summary = [{"name": img["name"], "mime": img["mime"], "bytes": img["bytes"],
+                    "sha256": img["sha256"][:8]} for img in images]
+        message_text = text + (f"\n[вложений: {len(images)}]" if images else "")
+        with mock.lock:
+            if not any(s["id"] == sid for s in mock.sessions):
+                self._error(404, "session not found")
+                return
+            mock.last_send = {
+                "sid": sid, "text": text, "images": images,
+            }
+            mock.actions.append(("send", sid, text, summary))
+            mock.session_items.setdefault(sid, []).append({
+                "id": f"u:sent{len(mock.actions)}",
+                "kind": "user",
+                "who": "Вы",
+                "time": "сейчас",
+                "text": message_text,
+                "status": "",
+            })
+        log.info("action send sid=%s text=%r images=%d %s", sid, text[:200], len(images),
+                 summarize_payload(summary))
+        self._send(200, {"ok": True, "images": len(images)})
 
     def _delete(self, sid):
         mock = self.mock
@@ -505,6 +622,7 @@ class _MockHandler(BaseHTTPRequestHandler):
                 return
             mock.sessions = [x for x in mock.sessions if x["id"] != sid]
             mock.actions.append(("delete", sid))
+        log.info("action delete sid=%s", sid)
         self._send(200, {"ok": True})
 
 
@@ -518,7 +636,11 @@ def main(argv=None):
     parser.add_argument("--latest-version", default=None,
                         help="version reported by /api/m/app/update (default: same as installed)")
     parser.add_argument("--apk", default=None, help="APK served when --latest-version differs from installed")
+    parser.add_argument("--log-file", default=None, help="log file (default: %%TEMP%%/ui-tests/android/mock-manual.log)")
     args = parser.parse_args(argv)
+    if not logging.getLogger(LOGGER_NAME).handlers:
+        target = Path(args.log_file) if args.log_file else (artifacts_dir() / "mock-manual.log")
+        configure_logging(target, truncate=False)
     mock = MockPocket(host=args.host, port=args.port, password=args.password, apk_path=args.apk)
     mock.installed_version = args.installed_version
     mock.latest_version = args.latest_version or args.installed_version

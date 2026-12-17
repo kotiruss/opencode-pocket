@@ -184,8 +184,11 @@ class FakeOC:
         self.sessions.insert(0, new)
         return new
 
-    def send_prompt(self, sid, text):
-        self.calls.append(("send_prompt", sid, text))
+    def send_prompt(self, sid, text, files=None):
+        if files:
+            self.calls.append(("send_prompt", sid, text, files))
+        else:
+            self.calls.append(("send_prompt", sid, text))
         return {"id": "msg_new"}
 
     def interrupt(self, sid):
@@ -881,6 +884,81 @@ class WebTests(unittest.TestCase):
         st, data = self.api("GET", "/api/m/sessions", token=api_token)
         self.assertEqual(st, 401)
 
+    def test_mobile_send_images(self):
+        import base64 as _b64
+        token, _ = self.server.auth.create_pair_token("apk-photos")
+        st, data = self.api("POST", "/api/m/pair", body={"code": token, "name": "apk-photos"})
+        self.assertEqual(st, 200, data)
+        api_token = data["token"]
+
+        png = _b64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+        png_b64 = _b64.b64encode(png).decode("ascii")
+        jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+        jpeg_b64 = _b64.b64encode(jpeg).decode("ascii")
+        wrapped = png_b64[:12] + "\n" + png_b64[12:]
+        self.oc.calls.clear()
+
+        # text + photo are forwarded to OpenCode as a data: URL attachment
+        st, data = self.api("POST", "/api/m/session/ses_active/send", token=api_token, body={
+            "text": "  что на фото?  ",
+            "images": [{"name": "  C:\\Users\\me\\shot 1.PNG ", "mime": "image/png", "data": wrapped}],
+        })
+        self.assertEqual(st, 200, data)
+        self.assertEqual(data, {"ok": True, "images": 1})
+        sent = [c for c in self.oc.calls if c[0] == "send_prompt" and len(c) == 4]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][1], "ses_active")
+        self.assertEqual(sent[0][2], "что на фото?")
+        self.assertEqual(sent[0][3], [{
+            "uri": "data:image/png;base64," + png_b64,
+            "name": "shot 1.PNG",
+        }])
+
+        # photo without text is allowed; image/jpg alias + fallback name
+        st, data = self.api("POST", "/api/m/session/ses_active/send", token=api_token, body={
+            "text": "",
+            "images": [{"data": jpeg_b64, "mime": "IMAGE/JPG"}],
+        })
+        self.assertEqual(st, 200, data)
+        sent = [c for c in self.oc.calls if c[0] == "send_prompt" and len(c) == 4][-1]
+        self.assertEqual(sent[2], "")
+        self.assertEqual(sent[3], [{"uri": "data:image/jpeg;base64," + jpeg_b64, "name": "photo-1.jpg"}])
+
+        # up to 4 images are accepted
+        four = [{"name": f"p{i}.png", "mime": "image/png", "data": png_b64} for i in range(4)]
+        st, data = self.api("POST", "/api/m/session/ses_active/send", token=api_token,
+                            body={"text": "4 фото", "images": four})
+        self.assertEqual(st, 200, data)
+        self.assertEqual(data["images"], 4)
+        self.assertEqual(len([c for c in self.oc.calls if c[0] == "send_prompt" and len(c) == 4][-1][3]), 4)
+
+        before = len(self.oc.calls)
+        five = [{"name": f"p{i}.png", "mime": "image/png", "data": png_b64} for i in range(5)]
+        bad_cases = [
+            {"text": "x", "images": five},
+            {"text": "x", "images": "not-a-list"},
+            {"text": "x", "images": [123]},
+            {"text": "x", "images": [{"mime": "image/svg+xml", "data": png_b64}]},
+            {"text": "x", "images": [{"mime": "application/octet-stream", "data": png_b64}]},
+            {"text": "x", "images": [{"mime": "image/png", "data": "!!!not-base64!!!"}]},
+            {"text": "x", "images": [{"mime": "image/png", "data": ""}]},
+            {"text": "x", "images": [{"mime": "image/png", "data": 123}]},
+            {"text": "x", "images": [{"mime": "image/png", "data": jpeg_b64}]},
+            {"text": "x", "images": [{"mime": "image/jpeg", "data": png_b64}]},
+            {"text": "x" * 20001, "images": [{"mime": "image/png", "data": png_b64}]},
+            {"text": "   "},
+        ]
+        for bad in bad_cases:
+            st, data = self.api("POST", "/api/m/session/ses_active/send", token=api_token, body=bad)
+            self.assertEqual(st, 400, (bad, data))
+            self.assertIn("error", data)
+        self.assertEqual(len(self.oc.calls), before)
+
+        # plain text still works without the files argument
+        st, data = self.api("POST", "/api/m/session/ses_active/send", token=api_token, body={"text": "без фото"})
+        self.assertEqual(st, 200, data)
+        self.assertIn(("send_prompt", "ses_active", "без фото"), self.oc.calls)
+
     def test_mobile_app_update(self):
         token, _ = self.server.auth.create_pair_token("apk-update")
         st, data = self.api("POST", "/api/m/pair", body={"code": token, "name": "apk-update"})
@@ -1126,6 +1204,23 @@ class WebTests(unittest.TestCase):
 
 
 class OpenCodeClientTests(unittest.TestCase):
+    def test_send_prompt_with_files(self):
+        client = OpenCodeClient("http://127.0.0.1:1", timeout=0.01)
+        files = [{"uri": "data:image/png;base64,AAAA", "name": "pixel.png"}]
+        with mock.patch.object(client, "_request", return_value={"data": {"id": "msg_1"}}) as req:
+            res = client.send_prompt("ses_1", "", files=files)
+        req.assert_called_once_with("POST", "/api/session/ses_1/prompt",
+                                    body={"text": "", "files": files})
+        self.assertEqual(res, {"id": "msg_1"})
+
+        with mock.patch.object(client, "_request", return_value=None) as req:
+            client.send_prompt("ses_1", "привет")
+        req.assert_called_once_with("POST", "/api/session/ses_1/prompt", body={"text": "привет"})
+
+        with mock.patch.object(client, "_request", return_value=None) as req:
+            client.send_prompt("ses_1", "привет", files=[])
+        req.assert_called_once_with("POST", "/api/session/ses_1/prompt", body={"text": "привет"})
+
     def test_session_snapshot_collects_all_parts(self):
         class FakeClient(OpenCodeClient):
             def __init__(self):
