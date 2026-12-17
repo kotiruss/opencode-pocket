@@ -31,7 +31,7 @@ MAX_IMAGES = 4
 PROMPT_MAX = 20000
 IMAGE_MIMES = ("image/jpeg", "image/png", "image/gif", "image/webp")
 TOKEN = "test-token-0123456789"
-INSTALLED_VERSION = "0.3.7"
+INSTALLED_VERSION = "0.3.8"
 SID_RE = r"^[A-Za-z0-9_-]+$"
 APK_PACKAGE = "com.opencode.pocket"
 
@@ -136,6 +136,7 @@ class MockPocket:
         self.update_check_delay = update_check_delay
         self.update_fail_remaining = 0  # >0: fail N checks, -1: fail forever
         self.download_fail_remaining = 0
+        self.send_hang = False  # True: hold /send responses (test hung uploads)
         self.lock = threading.Lock()
         self.sessions = initial_sessions()
         self.session_items = {}
@@ -180,6 +181,7 @@ class MockPocket:
             self.requests.clear()
             self.update_fail_remaining = 0
             self.download_fail_remaining = 0
+            self.send_hang = False
             self._next_id = 1
         log.debug("mock state reset")
 
@@ -272,7 +274,7 @@ class MockPocket:
             "sha256": sha,
             "page_url": f"https://github.com/kotiruss/opencode-pocket/releases/tag/v{self.latest_version}",
             "download": "/api/m/app/download",
-            "server_version": "0.5.7",
+            "server_version": "0.5.8",
         }
 
     def _apk_bytes(self):
@@ -541,6 +543,13 @@ class _MockHandler(BaseHTTPRequestHandler):
             self._send(200, {"ok": True, "title": title})
         elif action == "send":
             self._send_message(sid, data)
+        elif action == "interrupt":
+            with mock.lock:
+                was_active = bool(s["active"])
+                s["active"] = False
+                mock.actions.append(("interrupt", sid, was_active))
+            log.info("action interrupt sid=%s was_active=%s", sid, was_active)
+            self._send(200, {"ok": True, "interrupted": was_active})
         else:
             self._error(404, "not found")
 
@@ -625,6 +634,14 @@ class _MockHandler(BaseHTTPRequestHandler):
             })
         log.info("action send sid=%s text=%r images=%d %s", sid, text[:200], len(images),
                  summarize_payload(summary))
+        if mock.send_hang:
+            with mock.lock:
+                mock.actions.append(("send_hang", sid))
+            log.info("action send hung sid=%s for test", sid)
+            deadline = time.time() + 20
+            while mock.send_hang and time.time() < deadline:
+                time.sleep(0.1)
+            log.info("action send unblocked sid=%s send_hang=%s", sid, mock.send_hang)
         self._send(200, {"ok": True, "images": len(images)})
 
     def _delete(self, sid):

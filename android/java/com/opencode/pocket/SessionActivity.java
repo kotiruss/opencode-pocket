@@ -52,6 +52,9 @@ public class SessionActivity extends Activity {
     private static final int REQ_PICK_IMAGE = 4101;
     private static final int REQ_CAPTURE_IMAGE = 4102;
     private static final int MAX_ATTACHMENTS = 4;
+    /** Предельное время одной отправки: зависший запрос сам отменяется и разблокирует экран. */
+    private static final long SEND_PHOTO_TIMEOUT_MS = 45000;
+    private static final long SEND_TEXT_TIMEOUT_MS = 25000;
     /** Небольшие картинки (скриншоты) отправляем как есть, большие — сжимаем. */
     private static final int MAX_KEEP_BYTES = 1536 * 1024;
     private static final int MAX_DIMENSION = 1600;
@@ -65,7 +68,11 @@ public class SessionActivity extends Activity {
         int bytes;
     }
 
-    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    /**
+     * Пул потоков, а не один поток: отправка фото не должна блокировать
+     * автообновление и кнопку «Стоп».
+     */
+    private final ExecutorService io = Executors.newCachedThreadPool();
     private final Handler ui = new Handler();
     private final ArrayList<PendingImage> attachments = new ArrayList<PendingImage>();
 
@@ -74,6 +81,9 @@ public class SessionActivity extends Activity {
     private boolean loading = false;
     private boolean sending = false;
     private boolean processingImage = false;
+    private int sendSeq = 0;
+    private ApiClient.CancelToken activeSendCancel;
+    private Runnable sendWatchdog;
     private Uri cameraUri;
     private boolean permissionBusy = false;
     private boolean formBusy = false;
@@ -867,6 +877,11 @@ public class SessionActivity extends Activity {
     protected void onDestroy() {
         super.onDestroy();
         ui.removeCallbacksAndMessages(null);
+        ApiClient.CancelToken token = activeSendCancel;
+        activeSendCancel = null;
+        if (token != null) {
+            token.cancel("Экран закрыт");
+        }
         io.shutdownNow();
     }
 
@@ -887,12 +902,20 @@ public class SessionActivity extends Activity {
     }
 
     private void callApi(final String method, final String path, final JSONObject body, final ApiCallback cb) {
+        callApi(method, path, body, null, cb);
+    }
+
+    private void callApi(final String method, final String path, final JSONObject body,
+                         final ApiClient.CancelToken cancel, final ApiCallback cb) {
         final String base = Prefs.getBaseUrl(this);
         final String token = Prefs.getToken(this);
+        if (io.isShutdown()) {
+            return;
+        }
         io.execute(new Runnable() {
             public void run() {
                 try {
-                    final JSONObject res = ApiClient.request(method, base, token, path, body);
+                    final JSONObject res = ApiClient.request(method, base, token, path, body, cancel);
                     runOnUiThread(new Runnable() {
                         public void run() {
                             if (!isFinishing()) {
@@ -1561,7 +1584,7 @@ public class SessionActivity extends Activity {
     // ---------------------------------------------------------- send/stop/perm
     private void setSendingUi(boolean busy) {
         sending = busy;
-        sendButton.setEnabled(!busy);
+        sendButton.setText(busy ? "Отправка…" : "Отправить");
         if (photoButton != null) {
             photoButton.setEnabled(!busy);
         }
@@ -1570,8 +1593,31 @@ public class SessionActivity extends Activity {
         }
     }
 
+    private void clearSendWatchdog() {
+        if (sendWatchdog != null) {
+            ui.removeCallbacks(sendWatchdog);
+            sendWatchdog = null;
+        }
+        activeSendCancel = null;
+    }
+
+    /** Сбрасывает текущую отправку и разрывает её соединение (для «Стоп» и таймаута). */
+    private void cancelActiveSend(String reason) {
+        sendSeq++;
+        ApiClient.CancelToken token = activeSendCancel;
+        clearSendWatchdog();
+        if (token != null) {
+            token.cancel(reason);
+        }
+        if (sending) {
+            setSendingUi(false);
+        }
+    }
+
     private void sendPrompt() {
         if (sending) {
+            Toast.makeText(this, "Предыдущее сообщение ещё отправляется…", Toast.LENGTH_SHORT).show();
+            setStatus(Ui.COLOR_MUTED, "Отправка ещё идёт… Подождите или нажмите «Стоп».");
             return;
         }
         if (processingImage) {
@@ -1580,12 +1626,34 @@ public class SessionActivity extends Activity {
         }
         String text = input.getText() == null ? "" : input.getText().toString().trim();
         if (text.length() == 0 && attachments.isEmpty()) {
+            Toast.makeText(this, "Введите текст или прикрепите фото", Toast.LENGTH_SHORT).show();
             return;
         }
         setSendingUi(true);
         final int sentImages = attachments.size();
         final int sentTextLen = text.length();
+        final int seq = ++sendSeq;
+        final ApiClient.CancelToken cancel = new ApiClient.CancelToken();
+        activeSendCancel = cancel;
+        final long timeoutMs = sentImages > 0 ? SEND_PHOTO_TIMEOUT_MS : SEND_TEXT_TIMEOUT_MS;
+        final long timeoutSec = timeoutMs / 1000;
         setStatus(Ui.COLOR_MUTED, sentImages > 0 ? "Отправка фото…" : "Отправка…");
+        final Runnable watchdog = new Runnable() {
+            public void run() {
+                if (seq != sendSeq || !sending) {
+                    return;
+                }
+                String msg = "Сервер не ответил за " + timeoutSec + " с. Отправка отменена.";
+                Log.w(TAG, "send timeout sid=" + sid + " images=" + sentImages + " after_ms=" + timeoutMs);
+                sendSeq++;
+                clearSendWatchdog();
+                cancel.cancel(msg);
+                setSendingUi(false);
+                setStatus(Ui.COLOR_ERR, "Не отправлено: " + msg + " Нажмите «Отправить» ещё раз.");
+            }
+        };
+        sendWatchdog = watchdog;
+        ui.postDelayed(watchdog, timeoutMs);
         try {
             JSONObject body = new JSONObject();
             body.put("text", text);
@@ -1610,8 +1678,13 @@ public class SessionActivity extends Activity {
             } else {
                 Log.i(TAG, "send sid=" + sid + " text_len=" + sentTextLen + " images=0");
             }
-            callApi("POST", "/api/m/session/" + ApiClient.urlEncode(sid) + "/send", body, new ApiCallback() {
+            callApi("POST", "/api/m/session/" + ApiClient.urlEncode(sid) + "/send", body, cancel, new ApiCallback() {
                 public void onSuccess(JSONObject res) {
+                    if (seq != sendSeq) {
+                        return;
+                    }
+                    sendSeq++;
+                    clearSendWatchdog();
                     setSendingUi(false);
                     input.setText("");
                     attachments.clear();
@@ -1622,19 +1695,30 @@ public class SessionActivity extends Activity {
                 }
 
                 public void onError(ApiException e) {
+                    if (seq != sendSeq) {
+                        return;
+                    }
+                    sendSeq++;
+                    clearSendWatchdog();
                     setSendingUi(false);
                     Log.w(TAG, "send failed sid=" + sid + " status=" + e.status + " message=" + e.getMessage());
                     setStatus(Ui.COLOR_ERR, "Не отправлено: " + e.getMessage());
                 }
             });
         } catch (Throwable t) {
-            setSendingUi(false);
+            cancelActiveSend("Ошибка подготовки отправки");
             Log.e(TAG, "send error", t);
             setStatus(Ui.COLOR_ERR, "Не отправлено: " + t.getClass().getSimpleName());
         }
     }
 
     private void interrupt() {
+        // «Стоп» работает даже во время зависшей отправки: отменяем её и
+        // отдельным потоком (пул) отправляем /interrupt, не дожидаясь её конца.
+        if (sending) {
+            Log.i(TAG, "stop pressed during send: cancelling send sid=" + sid);
+            cancelActiveSend("Отправка отменена кнопкой «Стоп».");
+        }
         stopButton.setEnabled(false);
         setStatus(Ui.COLOR_MUTED, "Останавливаю…");
         callApi("POST", "/api/m/session/" + ApiClient.urlEncode(sid) + "/interrupt", new JSONObject(), new ApiCallback() {

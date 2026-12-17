@@ -884,6 +884,32 @@ class WebTests(unittest.TestCase):
         st, data = self.api("GET", "/api/m/sessions", token=api_token)
         self.assertEqual(st, 401)
 
+    def test_mobile_bad_json_logs_diagnostics(self):
+        token, _ = self.server.auth.create_pair_token("bad-json")
+        st, data = self.api("POST", "/api/m/pair", body={"code": token, "name": "bad-json"})
+        self.assertEqual(st, 200, data)
+        api_token = data["token"]
+
+        body = b'{"text": "secret-message-text", "images": [{"name": "x.png"'
+        buf = io.StringIO()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        with contextlib.redirect_stderr(buf):
+            conn.request("POST", "/api/m/session/ses_active/send", body=body, headers={
+                "Authorization": "Bearer " + api_token,
+                "Content-Type": "application/json",
+            })
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", "replace")
+            status = resp.status
+        conn.close()
+        self.assertEqual(status, 400, raw)
+        self.assertIn("bad json", raw)
+        out = buf.getvalue()
+        self.assertIn("json parse error", out)
+        self.assertIn(f"bytes={len(body)} expected={len(body)}", out)
+        self.assertIn("path=/api/m/session/ses_active/send", out)
+        self.assertNotIn("secret-message-text", out)
+
     def test_mobile_send_images(self):
         import base64 as _b64
         token, _ = self.server.auth.create_pair_token("apk-photos")

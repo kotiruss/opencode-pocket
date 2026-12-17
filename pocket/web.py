@@ -380,25 +380,43 @@ class PocketHandler(BaseHTTPRequestHandler):
         return {k: v[0] for k, v in parsed.items()}
 
     def _read_json(self, max_bytes: int = MAX_BODY) -> dict | None:
+        path = urllib.parse.urlsplit(self.path or "").path
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
         if length < 0 or length > max_bytes:
-            self._log_api(f"json rejected: content-length={length} limit={max_bytes} path={urllib.parse.urlsplit(self.path or '').path}")
+            self._log_api(f"json rejected: content-length={length} limit={max_bytes} path={path}")
             self._json(413, {"error": "too large"})
             return None
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if ctype and ctype != "application/json":
+            self._log_api(f"json rejected: content-type={ctype!r} path={path}")
             self._json(415, {"error": "expected application/json"})
             return None
         raw = self.rfile.read(length) if length else b"{}"
+        if length and len(raw) != length:
+            self._log_api(f"json short read: got={len(raw)} expected={length} path={path}")
         try:
-            data = json.loads(raw.decode("utf-8", "replace") or "{}")
-        except ValueError:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            self._log_api(f"json bad utf-8: at={exc.start} bytes={len(raw)} expected={length} path={path}")
+            self._json(400, {"error": "bad json"})
+            return None
+        if not text.strip():
+            text = "{}"
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            tail = raw[-8:].hex()
+            self._log_api(
+                f"json parse error: {type(exc).__name__}: {str(exc)[:120]} "
+                f"bytes={len(raw)} expected={length} tail={tail} path={path}"
+            )
             self._json(400, {"error": "bad json"})
             return None
         if not isinstance(data, dict):
+            self._log_api(f"json bad: expected object got={type(data).__name__} bytes={len(raw)} path={path}")
             self._json(400, {"error": "bad json"})
             return None
         return data

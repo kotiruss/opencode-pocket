@@ -653,6 +653,69 @@ def test_send_large_photo_is_compressed(app):
     app.shot("11_large_photo_sent")
 
 
+def test_stop_works_while_photo_send_is_hung(app):
+    """A hung photo upload must not freeze polling or the Stop button."""
+    png = _make_png(64, 48, (30, 120, 200))
+    remote = "/sdcard/Download/pocket_hang_test.png"
+    local = app.shots_dir / "pocket_hang_test.png"
+    local.write_bytes(png)
+    app.adb.shell(["mkdir", "-p", "/sdcard/Download"])
+    app.adb.shell(["rm", "-f", remote])
+    app.adb.push(str(local), remote)
+    scan = app.adb.shell([
+        "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+        "-d", "file://" + remote,
+    ])
+    log.info("pushed hang test photo %s (%d bytes); scan: %s",
+             remote, len(png), " ".join((scan or "").split())[:200])
+    time.sleep(1.5)
+
+    app.login()
+    app.tap_text("Активная сессия")
+    app.wait_text("Привет, агент!", timeout=25)
+    app.tap_text("Фото")
+    app.wait_text("Прикрепить фото")
+    app.tap_text("Выбрать из галереи")
+    _pick_from_downloads(app, "pocket_hang_test")
+    app.wait_text_contains("Фото: 1", timeout=30)
+
+    app.mock.send_hang = True
+    app.tap_text("Отправить")
+    app.wait_text_contains("Отправка фото…", timeout=15)
+    app.wait_until(lambda: app.mock.find_action("send_hang") is not None,
+                   timeout=15, what="hung send received by mock")
+    app.shot("12_send_hung")
+
+    def session_gets():
+        return len([r for r in app.mock.requests
+                    if r[0] == "GET" and r[1] == "/api/m/session/ses_active"])
+
+    polls_at_hang = session_gets()
+    app.wait_until(lambda: session_gets() > polls_at_hang, timeout=10,
+                   what="polling to continue while send is hung")
+    log.info("polling continued while send hung: GET session requests %d -> %d",
+             polls_at_hang, session_gets())
+
+    # Stop must reach the server and unblock the UI, not queue behind the hung send.
+    app.tap_text("Стоп")
+    app.wait_until(lambda: app.mock.find_action("interrupt") is not None,
+                   timeout=10, what="interrupt action while send is hung")
+    interrupt = app.mock.find_action("interrupt")
+    log.info("interrupt action recorded while send still hung: %s", interrupt)
+    assert interrupt[1] == "ses_active"
+    app.wait_text_contains("Выполнение остановлено", timeout=10)
+    app.wait_text("Отправить", timeout=10)
+    app.shot("12_stop_after_hung_send")
+
+    # User can send again after cancelling the stuck upload.
+    app.mock.send_hang = False
+    app.tap_text("Отправить")
+    app.wait_action("send", timeout=20)
+    app.wait_text_contains("[вложений: 1]", timeout=15)
+    app.wait_gone_contains("Фото: 1", timeout=15)
+    app.shot("12_retry_after_stop")
+
+
 def _row_center_y(app, title):
     b = app.bounds(title)
     return (b["top"] + b["bottom"]) // 2

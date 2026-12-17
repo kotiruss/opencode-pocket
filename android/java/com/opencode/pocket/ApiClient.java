@@ -35,6 +35,53 @@ final class ApiClient {
         void onProgress(long read, long total);
     }
 
+    /**
+     * Отмена запроса из другого потока: разрывает текущее соединение, чтобы
+     * зависшая отправка большого фото не блокировала экран навсегда.
+     */
+    static final class CancelToken {
+        private volatile HttpURLConnection conn;
+        private volatile String reason;
+
+        void cancel(String why) {
+            if (reason == null) {
+                reason = why == null || why.length() == 0 ? "Запрос отменён" : why;
+            }
+            HttpURLConnection c = conn;
+            if (c != null) {
+                try {
+                    c.disconnect();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        boolean isCancelled() {
+            return reason != null;
+        }
+
+        String reason() {
+            String r = reason;
+            return r == null ? "Запрос отменён" : r;
+        }
+
+        private void attach(HttpURLConnection c) {
+            conn = c;
+            if (reason != null && c != null) {
+                try {
+                    c.disconnect();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        private void detach(HttpURLConnection c) {
+            if (conn == c) {
+                conn = null;
+            }
+        }
+    }
+
     private ApiClient() {}
 
     static JSONObject get(String baseUrl, String token, String path) throws ApiException {
@@ -46,13 +93,20 @@ final class ApiClient {
     }
 
     static JSONObject request(String method, String baseUrl, String token, String path, JSONObject body) throws ApiException {
+        return request(method, baseUrl, token, path, body, null);
+    }
+
+    static JSONObject request(String method, String baseUrl, String token, String path, JSONObject body, CancelToken cancel) throws ApiException {
         // POST (отправка сообщения, разрешение, вход) не повторяем автоматически,
         // чтобы не продублировать действие; GET безопасно повторить.
         int attempts = "GET".equals(method) ? GET_ATTEMPTS : 1;
         ApiException last = null;
         for (int attempt = 0; attempt < attempts; attempt++) {
+            if (cancel != null && cancel.isCancelled()) {
+                throw new ApiException(0, cancel.reason());
+            }
             try {
-                return requestOnce(method, baseUrl, token, path, body);
+                return requestOnce(method, baseUrl, token, path, body, cancel);
             } catch (ApiException e) {
                 last = e;
                 if (attempt >= attempts - 1 || !isRetryable(method, e)) {
@@ -105,10 +159,16 @@ final class ApiClient {
         return conn;
     }
 
-    private static JSONObject requestOnce(String method, String baseUrl, String token, String path, JSONObject body) throws ApiException {
+    private static JSONObject requestOnce(String method, String baseUrl, String token, String path, JSONObject body, CancelToken cancel) throws ApiException {
         HttpURLConnection conn = null;
         try {
+            if (cancel != null && cancel.isCancelled()) {
+                throw new ApiException(0, cancel.reason());
+            }
             conn = openConnection(method, baseUrl, token, path, "application/json");
+            if (cancel != null) {
+                cancel.attach(conn);
+            }
             if (body != null) {
                 byte[] payload = body.toString().getBytes(UTF8);
                 conn.setDoOutput(true);
@@ -117,13 +177,30 @@ final class ApiClient {
                     conn.setFixedLengthStreamingMode(payload.length);
                 } catch (Throwable ignored) {
                 }
+                if (cancel != null && cancel.isCancelled()) {
+                    throw new ApiException(0, cancel.reason());
+                }
                 OutputStream os = conn.getOutputStream();
                 try {
-                    os.write(payload);
+                    int off = 0;
+                    while (off < payload.length) {
+                        if (cancel != null && cancel.isCancelled()) {
+                            throw new ApiException(0, cancel.reason());
+                        }
+                        int chunk = Math.min(16 * 1024, payload.length - off);
+                        os.write(payload, off, chunk);
+                        off += chunk;
+                    }
                     os.flush();
                 } finally {
-                    os.close();
+                    try {
+                        os.close();
+                    } catch (Throwable ignored) {
+                    }
                 }
+            }
+            if (cancel != null && cancel.isCancelled()) {
+                throw new ApiException(0, cancel.reason());
             }
             int status = conn.getResponseCode();
             InputStream stream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
@@ -149,31 +226,58 @@ final class ApiClient {
             Log.w(TAG, method + " " + path + " -> " + status + " " + message);
             throw new ApiException(status, message);
         } catch (ApiException e) {
+            if (cancel != null && cancel.isCancelled()) {
+                Log.w(TAG, method + " " + path + " cancelled: " + cancel.reason());
+                throw new ApiException(0, cancel.reason());
+            }
             throw e;
         } catch (UnknownHostException e) {
+            if (cancel != null && cancel.isCancelled()) {
+                Log.w(TAG, method + " " + path + " cancelled: " + cancel.reason());
+                throw new ApiException(0, cancel.reason());
+            }
             String msg = "Сервер не найден (нет DNS или интернета): " + friendlyHost(baseUrl);
             Log.w(TAG, method + " " + path + " failed: " + msg);
             throw new ApiException(0, msg);
         } catch (SocketTimeoutException e) {
+            if (cancel != null && cancel.isCancelled()) {
+                Log.w(TAG, method + " " + path + " cancelled: " + cancel.reason());
+                throw new ApiException(0, cancel.reason());
+            }
             String msg = "Сервер не ответил вовремя. Проверьте, что ПК включён и туннель запущен.";
             Log.w(TAG, method + " " + path + " failed: " + msg);
             throw new ApiException(0, msg);
         } catch (SSLException e) {
+            if (cancel != null && cancel.isCancelled()) {
+                Log.w(TAG, method + " " + path + " cancelled: " + cancel.reason());
+                throw new ApiException(0, cancel.reason());
+            }
             String msg = "Ошибка защищённого соединения (TLS): " + e.getClass().getSimpleName()
                     + ". Возможно, Android слишком старый для этого шифрования.";
             Log.w(TAG, method + " " + path + " failed: " + msg);
             throw new ApiException(0, msg);
         } catch (IOException e) {
+            if (cancel != null && cancel.isCancelled()) {
+                Log.w(TAG, method + " " + path + " cancelled: " + cancel.reason());
+                throw new ApiException(0, cancel.reason());
+            }
             String msg = "Нет связи с сервером: " + e.getClass().getSimpleName()
                     + (e.getMessage() == null ? "" : " (" + e.getMessage() + ")");
             Log.w(TAG, method + " " + path + " failed: " + msg);
             throw new ApiException(0, msg);
         } catch (Throwable e) {
+            if (cancel != null && cancel.isCancelled()) {
+                Log.w(TAG, method + " " + path + " cancelled: " + cancel.reason());
+                throw new ApiException(0, cancel.reason());
+            }
             String msg = "Ошибка запроса: " + e.getClass().getSimpleName()
                     + (e.getMessage() == null ? "" : " (" + e.getMessage() + ")");
             Log.w(TAG, method + " " + path + " failed: " + msg);
             throw new ApiException(0, msg);
         } finally {
+            if (cancel != null) {
+                cancel.detach(conn);
+            }
             if (conn != null) {
                 try {
                     conn.disconnect();
