@@ -498,6 +498,9 @@ public class SessionActivity extends Activity {
         boolean isTool = "tool".equals(kind);
         boolean isInfo = "info".equals(kind);
         boolean isError = "error".equals(kind);
+        // synthetic приходит как info с who="synthetic" (старый сервер) или kind="synthetic".
+        boolean isSynthetic = "synthetic".equals(kind) || (isInfo && "synthetic".equals(who));
+        boolean collapsible = isTool || isSynthetic;
         boolean toolError = isTool && "error".equals(status);
 
         LinearLayout block = new LinearLayout(this);
@@ -507,7 +510,7 @@ public class SessionActivity extends Activity {
         block.setPadding(hp, vp, hp, vp);
         if (isUser) {
             block.setBackgroundColor(Ui.COLOR_USER_BG);
-        } else if (isTool || isInfo) {
+        } else if (isTool || isInfo || isSynthetic) {
             block.setBackgroundColor(Ui.COLOR_TOOL_BG);
         }
 
@@ -527,11 +530,12 @@ public class SessionActivity extends Activity {
         }
         String baseHeader = header.toString();
 
-        if (isTool) {
-            // Вызов инструмента по умолчанию свёрнут; тап по блоку раскрывает/сворачивает.
+        if (collapsible) {
+            // Вызов инструмента и содержимое synthetic по умолчанию свёрнуты;
+            // тап по блоку раскрывает/сворачивает.
             String key = it.optString("id", "");
             if (key.length() == 0) {
-                key = "tool|" + who + "|" + time;
+                key = kind + "|" + who + "|" + time;
             }
             final String toolKey = key;
             final String toolHeader = baseHeader;
@@ -567,7 +571,7 @@ public class SessionActivity extends Activity {
             int textColor = Ui.COLOR_TEXT;
             if (isError) {
                 textColor = Ui.COLOR_ERR;
-            } else if (isInfo) {
+            } else if (isInfo || isSynthetic) {
                 textColor = 0xFF333333;
             }
             float sp = (isUser || "assistant".equals(kind) || isError) ? 15 : 13;
