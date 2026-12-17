@@ -1,0 +1,151 @@
+package com.opencode.pocket;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.IOException;
+import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
+import java.net.URL;
+import java.net.UnknownHostException;
+import java.nio.charset.Charset;
+
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLSocketFactory;
+
+import org.json.JSONObject;
+
+/** Minimal JSON client for the Pocket mobile API (java.net + org.json only). */
+final class ApiClient {
+    private static final Charset UTF8 = Charset.forName("UTF-8");
+    private static final int CONNECT_TIMEOUT_MS = 15000;
+    private static final int READ_TIMEOUT_MS = 30000;
+
+    private ApiClient() {}
+
+    static JSONObject get(String baseUrl, String token, String path) throws ApiException {
+        return request("GET", baseUrl, token, path, null);
+    }
+
+    static JSONObject post(String baseUrl, String token, String path, JSONObject body) throws ApiException {
+        return request("POST", baseUrl, token, path, body == null ? new JSONObject() : body);
+    }
+
+    static JSONObject request(String method, String baseUrl, String token, String path, JSONObject body) throws ApiException {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(baseUrl + path);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod(method);
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setUseCaches(false);
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("User-Agent", "OpenCodePocket-Android/1.0");
+            if (token != null && token.length() > 0) {
+                conn.setRequestProperty("Authorization", "Bearer " + token);
+            }
+            if (conn instanceof HttpsURLConnection) {
+                HttpsURLConnection https = (HttpsURLConnection) conn;
+                try {
+                    SSLSocketFactory base = https.getSSLSocketFactory();
+                    if (base == null) {
+                        base = (SSLSocketFactory) HttpsURLConnection.getDefaultSSLSocketFactory();
+                    }
+                    https.setSSLSocketFactory(new Tls12SocketFactory(base));
+                } catch (Throwable ignored) {
+                }
+            }
+            if (body != null) {
+                byte[] payload = body.toString().getBytes(UTF8);
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                try {
+                    conn.setFixedLengthStreamingMode(payload.length);
+                } catch (Throwable ignored) {
+                }
+                OutputStream os = conn.getOutputStream();
+                try {
+                    os.write(payload);
+                    os.flush();
+                } finally {
+                    os.close();
+                }
+            }
+            int status = conn.getResponseCode();
+            InputStream stream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            String text = readAll(stream);
+            JSONObject json = null;
+            if (text != null && text.trim().length() > 0) {
+                try {
+                    json = new JSONObject(text);
+                } catch (Throwable parseError) {
+                    json = null;
+                }
+            }
+            if (status >= 200 && status < 300) {
+                return json == null ? new JSONObject() : json;
+            }
+            String message = "HTTP " + status;
+            if (json != null && json.optString("error", "").length() > 0) {
+                message = json.optString("error");
+            }
+            throw new ApiException(status, message);
+        } catch (ApiException e) {
+            throw e;
+        } catch (UnknownHostException e) {
+            throw new ApiException(0, "Сервер не найден (нет DNS или интернета): " + friendlyHost(baseUrl));
+        } catch (SocketTimeoutException e) {
+            throw new ApiException(0, "Сервер не ответил вовремя. Проверьте, что ПК включён и туннель запущен.");
+        } catch (SSLException e) {
+            throw new ApiException(0, "Ошибка защищённого соединения (TLS): " + e.getClass().getSimpleName()
+                    + ". Возможно, Android слишком старый для этого шифрования.");
+        } catch (IOException e) {
+            throw new ApiException(0, "Нет связи с сервером: " + e.getClass().getSimpleName()
+                    + (e.getMessage() == null ? "" : " (" + e.getMessage() + ")"));
+        } catch (Throwable e) {
+            throw new ApiException(0, "Ошибка запроса: " + e.getClass().getSimpleName()
+                    + (e.getMessage() == null ? "" : " (" + e.getMessage() + ")"));
+        } finally {
+            if (conn != null) {
+                try {
+                    conn.disconnect();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static String friendlyHost(String baseUrl) {
+        try {
+            return new URL(baseUrl).getHost();
+        } catch (Throwable ignored) {
+            return baseUrl == null ? "" : baseUrl;
+        }
+    }
+
+    private static String readAll(InputStream stream) throws IOException {
+        if (stream == null) {
+            return "";
+        }
+        BufferedReader reader = new BufferedReader(new InputStreamReader(stream, UTF8), 8192);
+        StringBuilder sb = new StringBuilder();
+        char[] buf = new char[4096];
+        int n;
+        while ((n = reader.read(buf)) != -1) {
+            sb.append(buf, 0, n);
+        }
+        reader.close();
+        return sb.toString();
+    }
+
+    static String urlEncode(String value) {
+        try {
+            return java.net.URLEncoder.encode(value, "UTF-8");
+        } catch (Throwable ignored) {
+            return value == null ? "" : value;
+        }
+    }
+}

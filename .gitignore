@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.venv/
+tools/cloudflared.exe
+tools/cloudflared
+tools/*.part
+android/build/
+android/keystore/
+dist/

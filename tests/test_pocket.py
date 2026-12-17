@@ -1,0 +1,610 @@
+import http.client
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+import urllib.parse
+from pathlib import Path
+
+from pocket import render
+from pocket.auth import Auth, hash_password, verify_password, generate_password, parse_cookie
+from pocket.oc import OCError
+from pocket.store import Store
+from pocket.web import PocketServer
+
+
+class FakeClock:
+    def __init__(self, now=1_800_000_000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+class FakeOC:
+    def __init__(self):
+        self.active = {"ses_active"}
+        self.sessions = [
+            {
+                "id": "ses_active",
+                "title": "Активная <сессия>",
+                "location": {"directory": "D:\\projects\\opencode-pocket"},
+                "time": {"created": 1797500000000, "updated": 1797504700000},
+                "outcome": "succeeded",
+                "model": {"id": "deepseek/test-model"},
+                "agent": "build",
+            },
+            {
+                "id": "ses_idle",
+                "title": "Старая сессия",
+                "location": {"directory": "D:\\projects\\other"},
+                "time": {"created": 1797400000000, "updated": 1797400000000},
+                "outcome": "failed",
+                "model": {"id": "m"},
+                "agent": "build",
+            },
+        ]
+        self.messages = {
+            "ses_active": [
+                {"id": "m1", "type": "user", "time": {"created": 1797500000001}, "text": "Привет <b>мир</b>"},
+                {
+                    "id": "m2", "type": "assistant", "time": {"created": 1797500000002},
+                    "agent": "build", "model": {"id": "deepseek/test-model"},
+                    "content": [
+                        {"type": "reasoning", "text": "секретные размышления " * 5},
+                        {"type": "text", "text": "Готово: " + ("а" * 50)},
+                        {"type": "tool", "id": "t1", "name": "shell",
+                         "state": {"status": "completed", "input": {"command": "echo <hi>"},
+                                   "content": [{"type": "text", "text": "hi\n" + "x" * 30}]}},
+                        {"type": "tool", "id": "t2", "name": "webfetch",
+                         "state": {"status": "error", "input": {"url": "https://bad.example"},
+                                   "error": {"message": "network down"}}},
+                    ],
+                },
+                {"id": "m3", "type": "idle", "time": {"created": 1797500000003}, "outcome": "succeeded"},
+            ],
+            "ses_idle": [],
+        }
+        self.permissions = {
+            "ses_active": [
+                {"id": "perm_1", "sessionID": "ses_active", "action": "bash", "resources": ["rm -rf /tmp/x"],
+                 "message": "Разрешить команду?"}
+            ]
+        }
+        self.calls = []
+        self.projects = [
+            {"canonical": "D:\\projects\\opencode-pocket", "name": "", "active": 2},
+            {"canonical": "D:\\projects", "name": "", "active": 1},
+        ]
+
+    def list_sessions(self, limit=25, order="desc", search=None):
+        items = self.sessions
+        if search:
+            items = [s for s in items if search.lower() in (s.get("title") or "").lower()]
+        return list(items[:limit])
+
+    def active_ids(self):
+        return set(self.active)
+
+    def _find(self, sid):
+        for s in self.sessions:
+            if s["id"] == sid:
+                return s
+        raise OCError(404, "session not found")
+
+    def get_session(self, sid):
+        return self._find(sid)
+
+    def get_messages(self, sid, limit=12):
+        self._find(sid)
+        return list(self.messages.get(sid, []))[-limit:]
+
+    def list_permissions(self, sid):
+        return list(self.permissions.get(sid, []))
+
+    def create_session(self, directory, title=None):
+        self.calls.append(("create_session", directory, title))
+        new = {
+            "id": "ses_new1",
+            "title": title or "Новая",
+            "location": {"directory": directory},
+            "time": {"created": 1797505000000, "updated": 1797505000000},
+            "model": {"id": "m"},
+            "agent": "build",
+        }
+        self.sessions.insert(0, new)
+        return new
+
+    def send_prompt(self, sid, text):
+        self.calls.append(("send_prompt", sid, text))
+        return {"id": "msg_new"}
+
+    def interrupt(self, sid):
+        self.calls.append(("interrupt", sid))
+        return {"interrupted": True}
+
+    def reply_permission(self, sid, request_id, decision):
+        self.calls.append(("reply_permission", sid, request_id, decision))
+
+    def list_projects(self):
+        return list(self.projects)
+
+
+class AuthTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.tmp.name) / "state.json")
+        self.clock = FakeClock()
+        self.auth = Auth(self.store, now=self.clock)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_password_hash_roundtrip(self):
+        record = hash_password("s3cret-pass", iterations=1000)
+        self.assertTrue(verify_password("s3cret-pass", record))
+        self.assertFalse(verify_password("wrong", record))
+        self.assertNotIn("s3cret-pass", str(record))
+        pw = generate_password(20)
+        self.assertEqual(len(pw), 20)
+
+    def test_set_password_min_length_and_revokes(self):
+        with self.assertRaises(ValueError):
+            self.auth.set_password("short")
+        sid, token = self.auth.create_session("phone", "1.2.3.4")
+        self.assertIsNotNone(self.auth.lookup_session(token))
+        self.auth.set_password("long-enough-password")
+        self.assertIsNone(self.auth.lookup_session(token))
+        self.assertTrue(self.auth.check_password("long-enough-password"))
+
+    def test_session_lifecycle_and_expiry(self):
+        sid, token = self.auth.create_session("phone", "1.2.3.4")
+        sess = self.auth.lookup_session(token)
+        self.assertEqual(sess["sid"], sid)
+        self.assertTrue(self.auth.verify_csrf(sid, self.auth.csrf_token(sid)))
+        self.assertFalse(self.auth.verify_csrf(sid, "0" * 32))
+        self.assertFalse(self.auth.verify_csrf(sid, None))
+        self.assertEqual(len(self.auth.list_sessions()), 1)
+        self.clock.now += self.auth.session_ttl + 1
+        self.assertIsNone(self.auth.lookup_session(token))
+        self.assertEqual(self.auth.list_sessions(), [])
+
+    def test_pair_token_single_use_and_expiry(self):
+        token, expires = self.auth.create_pair_token("nokia")
+        self.assertEqual(self.auth.consume_pair_token(token), "nokia")
+        self.assertIsNone(self.auth.consume_pair_token(token))
+        token2, _ = self.auth.create_pair_token("old")
+        self.clock.now += self.auth.pair_ttl + 1
+        self.assertIsNone(self.auth.consume_pair_token(token2))
+
+    def test_lockout(self):
+        ip = "203.0.113.9"
+        self.assertEqual(self.auth.is_locked(ip), 0)
+        for _ in range(4):
+            self.auth.record_failure(ip)
+        self.assertEqual(self.auth.is_locked(ip), 0)
+        self.auth.record_failure(ip)
+        self.assertGreater(self.auth.is_locked(ip), 0)
+        self.clock.now += 301
+        self.assertEqual(self.auth.is_locked(ip), 0)
+        self.auth.record_success(ip)
+        self.assertEqual(self.store.data["lockout"], {})
+
+    def test_parse_cookie(self):
+        self.assertEqual(parse_cookie("a=1; op_session=abc; b=2", "op_session"), "abc")
+        self.assertIsNone(parse_cookie(None, "op_session"))
+
+
+class RenderTests(unittest.TestCase):
+    def test_escaping_and_truncation(self):
+        m = {"id": "1", "type": "user", "time": {"created": 1797500000000}, "text": "<script>alert(1)</script>"}
+        html_out, cut = render.render_message(m, now=1797500000)
+        self.assertNotIn("<script>", html_out)
+        self.assertIn("&lt;script&gt;", html_out)
+        self.assertFalse(cut)
+        big = {"id": "2", "type": "user", "time": {"created": 1797500000000}, "text": "z" * (render.TEXT_LIMIT + 100)}
+        html_out, cut = render.render_message(big, now=1797500000)
+        self.assertTrue(cut)
+        self.assertIn("обрезано", html_out)
+        html_full, cut_full = render.render_message(big, full=True, now=1797500000)
+        self.assertFalse(cut_full)
+        self.assertEqual(html_full.count("z"), render.TEXT_LIMIT + 100)
+
+    def test_session_page_hides_reasoning_and_escapes(self):
+        oc = FakeOC()
+        sess = oc.get_session("ses_active")
+        html_out, _ = render.render_session(
+            sess, oc.messages["ses_active"], True, oc.permissions["ses_active"], "ses_active", "csrf123"
+        )
+        self.assertIn("Активная &lt;сессия&gt;", html_out)
+        self.assertIn("&lt;b&gt;мир&lt;/b&gt;", html_out)
+        self.assertIn("[размышления:", html_out)
+        self.assertNotIn("секретные размышления", html_out)
+        self.assertIn("shell", html_out)
+        self.assertIn("echo &lt;hi&gt;", html_out)
+        self.assertIn("network down", html_out)
+        self.assertIn("Запрос разрешения", html_out)
+        self.assertIn('value="reject"', html_out)
+        self.assertIn("Остановить выполнение", html_out)
+        self.assertNotIn('http-equiv="refresh"', html_out)
+        # full mode shows reasoning
+        html_full, _ = render.render_session(
+            sess, oc.messages["ses_active"], False, [], "ses_active", "csrf123", full=True
+        )
+        self.assertIn("секретные размышления", html_full)
+        self.assertNotIn("Остановить выполнение", html_full)
+
+    def test_live_refresh_only_when_enabled(self):
+        oc = FakeOC()
+        sess = oc.get_session("ses_active")
+        no_live, _ = render.render_session(sess, [], True, [], "ses_active", "c", live=False)
+        self.assertNotIn('http-equiv="refresh"', no_live)
+        live, _ = render.render_session(sess, [], True, [], "ses_active", "c", live=True)
+        self.assertIn('http-equiv="refresh"', live)
+        self.assertIn("/s/ses_active?live=1", live)
+
+
+class WebTests(unittest.TestCase):
+    PASSWORD = "test-password-123"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.store = Store(Path(cls.tmp.name) / "state.json")
+        cls.oc = FakeOC()
+        cls.server = PocketServer(("127.0.0.1", 0), cls.store, cls.oc, cookie_secure=False)
+        cls.server.auth.set_password(cls.PASSWORD)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.tmp.cleanup()
+
+    def req(self, method, path, *, cookie=None, form=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        hdrs = dict(headers or {})
+        body = None
+        if form is not None:
+            body = urllib.parse.urlencode(form).encode("utf-8")
+            hdrs["Content-Type"] = "application/x-www-form-urlencoded"
+        if cookie:
+            hdrs["Cookie"] = "op_session=" + cookie
+        conn.request(method, path, body=body, headers=hdrs)
+        resp = conn.getresponse()
+        text = resp.read().decode("utf-8", "replace")
+        set_cookie = resp.getheader("Set-Cookie")
+        location = resp.getheader("Location")
+        status = resp.status
+        conn.close()
+        return status, text, set_cookie, location
+
+    def _cookie_value(self, set_cookie):
+        self.assertIsNotNone(set_cookie)
+        return set_cookie.split(";", 1)[0].split("=", 1)[1]
+
+    def login(self, headers=None):
+        status, text, cookie, location = self.req("POST", "/login", form={"password": self.PASSWORD}, headers=headers)
+        self.assertEqual(status, 303, text[:300])
+        self.assertEqual(location, "/")
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Strict", cookie)
+        return self._cookie_value(cookie)
+
+    def test_full_flow(self):
+        # unauthenticated -> redirect to login
+        status, text, _, location = self.req("GET", "/")
+        self.assertEqual(status, 303)
+        self.assertEqual(location, "/login")
+        status, text, _, _ = self.req("GET", "/login")
+        self.assertEqual(status, 200)
+        self.assertIn('name="password"', text)
+
+        # wrong password
+        status, text, _, _ = self.req("POST", "/login", form={"password": "nope"}, headers={"CF-Connecting-IP": "203.0.113.7"})
+        self.assertEqual(status, 401)
+        self.assertIn("Неверный пароль", text)
+
+        # lockout after repeated failures from one IP
+        attacker = {"CF-Connecting-IP": "203.0.113.8"}
+        for _ in range(5):
+            status, _, _, _ = self.req("POST", "/login", form={"password": "bad"}, headers=attacker)
+            self.assertEqual(status, 401)
+        status, text, _, _ = self.req("POST", "/login", form={"password": self.PASSWORD}, headers=attacker)
+        self.assertEqual(status, 429)
+        self.assertIn("Слишком много попыток", text)
+        # other IP is unaffected
+        cookie = self.login()
+
+        # home
+        status, text, _, _ = self.req("GET", "/", cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertIn("Активная &lt;сессия&gt;", text)
+        self.assertIn("[выполняется]", text)
+        self.assertIn("ошибка", text)
+        self.assertIn("/s/ses_active", text)
+        # search passes through to API
+        status, text, _, _ = self.req("GET", "/?q=" + urllib.parse.quote("Старая"), cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertIn("Старая сессия", text)
+        self.assertNotIn("ses_active", text)
+
+        # session page
+        status, text, _, _ = self.req("GET", "/s/ses_active", cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertIn("shell", text)
+        self.assertIn("Запрос разрешения", text)
+        self.assertIn("Остановить выполнение", text)
+        self.assertIn("&lt;b&gt;мир&lt;/b&gt;", text)
+        self.assertNotIn("секретные размышления", text)
+
+        # get csrf token from page
+        marker = 'name="csrf" value="'
+        csrf = text.split(marker, 1)[1].split('"', 1)[0]
+        self.assertEqual(len(csrf), 32)
+
+        # POST without valid CSRF is rejected
+        status, _, _, _ = self.req("POST", "/s/ses_active/send", cookie=cookie,
+                                   form={"csrf": "bad", "text": "hello"})
+        self.assertEqual(status, 400)
+
+        # send prompt
+        status, _, _, location = self.req("POST", "/s/ses_active/send", cookie=cookie,
+                                          form={"csrf": csrf, "text": "hello from phone"})
+        self.assertEqual(status, 303)
+        self.assertEqual(location, "/s/ses_active?sent=1")
+        self.assertIn(("send_prompt", "ses_active", "hello from phone"), self.oc.calls)
+
+        # empty prompt rejected, nothing sent
+        before = len([c for c in self.oc.calls if c[0] == "send_prompt"])
+        status, text, _, _ = self.req("POST", "/s/ses_active/send", cookie=cookie, form={"csrf": csrf, "text": "   "})
+        self.assertEqual(status, 400)
+        self.assertEqual(before, len([c for c in self.oc.calls if c[0] == "send_prompt"]))
+
+        # permission reply
+        status, _, _, location = self.req("POST", "/s/ses_active/permission", cookie=cookie,
+                                          form={"csrf": csrf, "request_id": "perm_1", "decision": "reject"})
+        self.assertEqual(status, 303)
+        self.assertIn(("reply_permission", "ses_active", "perm_1", "reject"), self.oc.calls)
+
+        # interrupt
+        status, _, _, location = self.req("POST", "/s/ses_active/interrupt", cookie=cookie, form={"csrf": csrf})
+        self.assertEqual(status, 303)
+        self.assertIn(("interrupt", "ses_active"), self.oc.calls)
+
+        # new session page + submit
+        status, text, _, _ = self.req("GET", "/new", cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertIn("D:\\projects\\opencode-pocket", text)
+        status, _, _, location = self.req("POST", "/new", cookie=cookie, form={
+            "csrf": csrf, "directory": "D:\\projects\\opencode-pocket",
+            "custom_directory": "D:\\projects\\test lab", "title": "С телефона",
+        })
+        self.assertEqual(status, 303)
+        self.assertEqual(location, "/s/ses_new1")
+        self.assertIn(("create_session", "D:\\projects\\test lab", "С телефона"), self.oc.calls)
+
+        # unknown session -> 404 page
+        status, text, _, _ = self.req("GET", "/s/ses_missing", cookie=cookie)
+        self.assertEqual(status, 404)
+        self.assertIn("Сессия не найдена", text)
+        status, _, _, _ = self.req("GET", "/s/bad%2Fid", cookie=cookie)
+        self.assertEqual(status, 404)
+
+        # devices page + hooks
+        status, text, _, _ = self.req("GET", "/devices", cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertIn("это устройство", text)
+        self.assertIn("python -m pocket passwd", text)
+        self.assertIn("Выйти на этом устройстве", text)
+
+    def test_pairing_link_and_revoke(self):
+        token, _ = self.server.auth.create_pair_token("nokia")
+        status, text, cookie, location = self.req("GET", "/auth/connect/" + token)
+        self.assertEqual(status, 303)
+        self.assertEqual(location, "/")
+        value = self._cookie_value(cookie)
+        # token is single-use
+        status, text, _, _ = self.req("GET", "/auth/connect/" + token)
+        self.assertEqual(status, 410)
+        self.assertIn("недействительна", text)
+        # cookie works
+        status, text, _, _ = self.req("GET", "/", cookie=value)
+        self.assertEqual(status, 200)
+        # session list contains the paired device
+        sessions = self.server.auth.list_sessions()
+        self.assertTrue(any(s["name"] == "nokia" for s in sessions))
+        # revoke it
+        sid = [s["sid"] for s in sessions if s["name"] == "nokia"][0]
+        status, text, _, _ = self.req("GET", "/devices", cookie=value)
+        csrf = text.split('name="csrf" value="', 1)[1].split('"', 1)[0]
+        status, _, _, location = self.req("POST", "/devices/revoke", cookie=value, form={"csrf": csrf, "sid": sid})
+        self.assertEqual(status, 303)
+        self.assertEqual(location, "/login")
+        status, _, _, location = self.req("GET", "/", cookie=value)
+        self.assertEqual(status, 303)
+        self.assertEqual(location, "/login")
+
+    def api(self, method, path, *, token=None, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        headers = dict(headers or {})
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        conn.request(method, path, body=data, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", "replace")
+        status = resp.status
+        conn.close()
+        try:
+            payload = json.loads(raw) if raw else None
+        except ValueError:
+            payload = raw
+        return status, payload
+
+    def test_mobile_api(self):
+        st, data = self.api("GET", "/api/m/sessions")
+        self.assertEqual(st, 401)
+        self.assertEqual(data["error"], "unauthorized")
+
+        st, data = self.api("POST", "/api/m/pair", body={"code": "nope"})
+        self.assertEqual(st, 410)
+
+        token, _ = self.server.auth.create_pair_token("apk-phone")
+        st, data = self.api("POST", "/api/m/pair", body={
+            "code": f"https://x.trycloudflare.com/auth/connect/{token}", "name": "brick-phone",
+        })
+        self.assertEqual(st, 200, data)
+        api_token = data["token"]
+        self.assertEqual(data["name"], "brick-phone")
+        # one-time code cannot be reused
+        st, data = self.api("POST", "/api/m/pair", body={"code": token})
+        self.assertEqual(st, 410)
+
+        st, data = self.api("GET", "/api/m/sessions", token=api_token)
+        self.assertEqual(st, 200)
+        by_id = {s["id"]: s for s in data["sessions"]}
+        self.assertTrue(by_id["ses_active"]["active"])
+        self.assertEqual(by_id["ses_active"]["status"], "выполняется")
+        self.assertEqual(by_id["ses_idle"]["status"], "ошибка")
+        self.assertIn("dir_short", by_id["ses_active"])
+
+        st, data = self.api("GET", "/api/m/sessions?q=" + urllib.parse.quote("Старая"), token=api_token)
+        self.assertEqual([s["id"] for s in data["sessions"]], ["ses_idle"])
+
+        st, data = self.api("GET", "/api/m/projects", token=api_token)
+        self.assertEqual(st, 200)
+        self.assertIn("D:\\projects\\opencode-pocket", data["directories"])
+
+        st, data = self.api("GET", "/api/m/session/ses_active", token=api_token)
+        self.assertEqual(st, 200)
+        self.assertTrue(data["session"]["active"])
+        self.assertEqual(data["session"]["title"], "Активная <сессия>")
+        self.assertEqual(len(data["permissions"]), 1)
+        self.assertEqual(data["permissions"][0]["id"], "perm_1")
+        self.assertEqual(data["permissions"][0]["resources"], "rm -rf /tmp/x")
+        kinds = [i["kind"] for i in data["items"]]
+        for expected in ("user", "assistant", "tool"):
+            self.assertIn(expected, kinds)
+        text_all = "\n".join(i["text"] for i in data["items"])
+        self.assertIn("Привет <b>мир</b>", text_all)
+        self.assertIn("network down", text_all)
+        error_tools = [i for i in data["items"] if i["kind"] == "tool" and i["status"] == "error"]
+        self.assertTrue(error_tools)
+        self.assertNotIn("секретные размышления", text_all)
+        st, full_data = self.api("GET", "/api/m/session/ses_active?full=1", token=api_token)
+        self.assertTrue(any(i["who"] == "Размышления" and "секретные размышления" in i["text"] for i in full_data["items"]))
+
+        st, data = self.api("POST", "/api/m/session/ses_active/send", token=api_token, body={"text": "из apk"})
+        self.assertEqual(st, 200)
+        self.assertIn(("send_prompt", "ses_active", "из apk"), self.oc.calls)
+        st, data = self.api("POST", "/api/m/session/ses_active/send", token=api_token, body={"text": "  "})
+        self.assertEqual(st, 400)
+
+        st, data = self.api("POST", "/api/m/session/ses_active/permission", token=api_token, body={
+            "request_id": "perm_1", "decision": "always",
+        })
+        self.assertEqual(st, 200)
+        self.assertIn(("reply_permission", "ses_active", "perm_1", "always"), self.oc.calls)
+        st, data = self.api("POST", "/api/m/session/ses_active/permission", token=api_token, body={
+            "request_id": "perm_1", "decision": "bogus",
+        })
+        self.assertEqual(st, 400)
+
+        st, data = self.api("POST", "/api/m/session/ses_active/interrupt", token=api_token, body={})
+        self.assertEqual(st, 200)
+        self.assertTrue(data["interrupted"])
+        self.assertIn(("interrupt", "ses_active"), self.oc.calls)
+
+        st, data = self.api("POST", "/api/m/sessions", token=api_token, body={"directory": "D:\\projects\\p", "title": "apk"})
+        self.assertEqual(st, 200)
+        self.assertEqual(data["id"], "ses_new1")
+        self.assertIn(("create_session", "D:\\projects\\p", "apk"), self.oc.calls)
+
+        st, data = self.api("GET", "/api/m/session/ses_missing", token=api_token)
+        self.assertEqual(st, 404)
+        self.assertIn("error", data)
+
+        # revoke-all from another process invalidates the API token too
+        other = Store(self.store.path)
+        Auth(other).revoke_all()
+        st, data = self.api("GET", "/api/m/sessions", token=api_token)
+        self.assertEqual(st, 401)
+
+    def test_mobile_password_login_and_lockout(self):
+        ip_a = {"CF-Connecting-IP": "198.51.100.20"}
+        ip_b = {"CF-Connecting-IP": "198.51.100.21"}
+        # wrong password -> 401
+        st, data = self.api("POST", "/api/m/login", body={"password": "wrong", "name": "brick"}, headers=ip_a)
+        self.assertEqual(st, 401)
+        self.assertEqual(data["error"], "Неверный пароль.")
+        # empty password -> 401
+        st, data = self.api("POST", "/api/m/login", body={"password": "", "name": "brick"}, headers=ip_a)
+        self.assertEqual(st, 401)
+        # lockout after repeated failures from one IP (shared with web login limiter)
+        for _ in range(4):
+            st, _ = self.api("POST", "/api/m/login", body={"password": "bad"}, headers=ip_b)
+            self.assertEqual(st, 401)
+        st, data = self.api("POST", "/api/m/login", body={"password": "bad"}, headers=ip_b)
+        self.assertEqual(st, 429)
+        self.assertIn("Слишком много попыток", data["error"])
+        st, data = self.api("POST", "/api/m/login", body={"password": self.PASSWORD}, headers=ip_b)
+        self.assertEqual(st, 429)
+        # another IP can still log in with the single correct password
+        st, data = self.api("POST", "/api/m/login", body={"password": self.PASSWORD, "name": "brick"}, headers=ip_a)
+        self.assertEqual(st, 200, data)
+        token = data["token"]
+        self.assertEqual(data["name"], "brick")
+        st, me = self.api("GET", "/api/m/me", token=token)
+        self.assertEqual(st, 200)
+        self.assertEqual(me["name"], "brick")
+        st, data = self.api("GET", "/api/m/sessions", token=token)
+        self.assertEqual(st, 200)
+        self.assertIn("sessions", data)
+        # token from password login is a regular device session and can be revoked
+        sessions = self.server.auth.list_sessions()
+        self.assertTrue(any(s["name"] == "brick" for s in sessions))
+        other = Store(self.store.path)
+        Auth(other).revoke_all()
+        st, _ = self.api("GET", "/api/m/sessions", token=token)
+        self.assertEqual(st, 401)
+        # wrong HTTP method
+        st, _ = self.api("GET", "/api/m/login")
+        self.assertEqual(st, 405)
+
+    def test_cli_cross_process_pair_and_revoke(self):
+        # Simulate the CLI process (`pair`, `revoke-all`) writing the same state file.
+        other = Store(self.store.path)
+        token, _ = Auth(other).create_pair_token("cli-phone")
+        status, text, cookie, location = self.req("GET", "/auth/connect/" + token)
+        self.assertEqual(status, 303, text[:300])
+        self.assertEqual(location, "/")
+        value = self._cookie_value(cookie)
+        # revoke-all from another process must invalidate the session without restart
+        other2 = Store(self.store.path)
+        Auth(other2).revoke_all()
+        status, _, _, location = self.req("GET", "/", cookie=value)
+        self.assertEqual(status, 303)
+        self.assertEqual(location, "/login")
+
+    def test_logout_and_revoke_all(self):
+        cookie = self.login(headers={"CF-Connecting-IP": "203.0.113.10"})
+        status, text, _, _ = self.req("GET", "/devices", cookie=cookie)
+        csrf = text.split('name="csrf" value="', 1)[1].split('"', 1)[0]
+        status, _, _, location = self.req("POST", "/logout", cookie=cookie, form={"csrf": csrf})
+        self.assertEqual(status, 303)
+        self.assertEqual(location, "/login")
+        status, _, _, location = self.req("GET", "/", cookie=cookie)
+        self.assertEqual(status, 303)
+
+
+if __name__ == "__main__":
+    unittest.main()
