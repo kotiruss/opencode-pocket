@@ -719,10 +719,13 @@ def _ngrok_wizard(host: str, port: int, existing: dict | None = None) -> dict | 
         if not token:
             print(paint("  Отменено: токен пустой.", "yellow"))
             return None
-    if len(token) < 8 or any(c.isspace() for c in token):
+    token = ngrok.normalize_token(token)
+    if not token:
         print()
-        print(box([paint("Authtoken выглядит некорректно (пробелы или слишком короткий).", "red")],
-                  title="ошибка"))
+        print(box([
+            paint("Authtoken выглядит некорректно.", "red"),
+            "Вставьте токен или строку «ngrok config add-authtoken ...» целиком.",
+        ], title="ошибка"))
         return None
 
     default_domain = existing["domain"] if existing else ""

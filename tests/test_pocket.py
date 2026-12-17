@@ -728,6 +728,24 @@ class NgrokTests(unittest.TestCase):
         self.assertEqual(ngrok.normalize_domain("localhost"), "")
         self.assertEqual(ngrok.normalize_domain("bad host.ngrok.app"), "")
         self.assertEqual(ngrok.normalize_domain(""), "")
+        self.assertEqual(
+            ngrok.normalize_domain("ngrok http 8080 --url https://Abc.ngrok-free.dev"),
+            "abc.ngrok-free.dev",
+        )
+
+    def test_token_normalization(self):
+        self.assertEqual(ngrok.normalize_token("  tok_1234567890  "), "tok_1234567890")
+        self.assertEqual(ngrok.normalize_token('"tok_1234567890"'), "tok_1234567890")
+        self.assertEqual(
+            ngrok.normalize_token("ngrok config add-authtoken tok_1234567890"),
+            "tok_1234567890",
+        )
+        self.assertEqual(ngrok.normalize_token("ngrok config add-authtoken"), "")
+        self.assertEqual(ngrok.normalize_token(""), "")
+        self.assertEqual(ngrok.normalize_token("short"), "")
+        cfg = ngrok.normalize({"authtoken": "ngrok config add-authtoken tok_1234567890",
+                               "domain": "abc.ngrok-free.dev"})
+        self.assertEqual(cfg["authtoken"], "tok_1234567890")
 
     def test_config_roundtrip_and_private_files(self):
         self.assertFalse(ngrok.is_configured())

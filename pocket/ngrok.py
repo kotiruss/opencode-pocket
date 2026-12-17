@@ -126,10 +126,37 @@ def agent_config_path() -> Path:
     return config.state_dir() / AGENT_CONFIG_NAME
 
 
-def normalize_domain(value: str) -> str:
-    raw = (value or "").strip()
+def normalize_token(value: str) -> str:
+    """Принять токен как есть или целую строку `ngrok config add-authtoken ...`."""
+    raw = (value or "").strip().strip('"').strip("'")
     if not raw:
         return ""
+    parts = raw.split()
+    if len(parts) > 1:
+        lowered = [p.lower() for p in parts]
+        if "add-authtoken" in lowered:
+            idx = lowered.index("add-authtoken")
+            rest = [p for p in parts[idx + 1:] if not p.startswith("-")]
+            raw = rest[0] if rest else ""
+        else:
+            return ""
+    raw = raw.strip('"').strip("'")
+    if not raw or len(raw) < 8 or any(c.isspace() for c in raw):
+        return ""
+    return raw
+
+
+def normalize_domain(value: str) -> str:
+    raw = (value or "").strip().strip('"').strip("'")
+    if not raw:
+        return ""
+    if any(c.isspace() for c in raw):
+        # Разрешаем вставить целиком команду:
+        #   ngrok http 8080 --url https://xxxx.ngrok-free.app
+        candidates = [p.strip('"').strip("'") for p in raw.split() if "://" in p]
+        if not candidates:
+            return ""
+        raw = candidates[-1]
     if "://" not in raw:
         raw = "https://" + raw
     try:
@@ -151,9 +178,9 @@ def normalize_domain(value: str) -> str:
 def normalize(data: dict | None) -> dict | None:
     if not isinstance(data, dict):
         return None
-    token = str(data.get("authtoken") or "").strip()
+    token = normalize_token(str(data.get("authtoken") or ""))
     domain = normalize_domain(str(data.get("domain") or ""))
-    if not token or len(token) < 8 or any(c.isspace() for c in token):
+    if not token:
         return None
     if not domain:
         return None
