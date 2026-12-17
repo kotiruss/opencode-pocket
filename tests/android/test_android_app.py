@@ -7,6 +7,7 @@ screenshots and failure dumps are saved next to it.
 
 import base64
 import hashlib
+import os
 import random
 import struct
 import time
@@ -346,6 +347,10 @@ def _sessions_log(app):
     return app.shell(["logcat", "-d", "-s", "PocketSessions:V"])
 
 
+def _api_log(app):
+    return app.shell(["logcat", "-d", "-s", "PocketApi:V"])
+
+
 def test_update_check_retries_after_failure(app):
     """A failed manual update check shows a 5 s countdown and retries by itself."""
     app.login()
@@ -421,6 +426,67 @@ def test_update_download_retries_and_can_be_cancelled(app):
     assert _mock_count(app, "/api/m/app/download") == downloads_after_cancel, \
         "cancelled download retry must not run again"
     app.shot("12_update_download_retry_cancelled")
+
+
+def test_update_download_uses_range_chunks(app, installed_apk):
+    """The APK is downloaded in small Range chunks from the server cache path."""
+    app.login()
+    time.sleep(2.0)
+    apk_path = installed_apk["path"]
+    apk_size = os.path.getsize(apk_path)
+    app.mock.latest_version = "9.9.9"
+    app.mock.apk_path = apk_path  # valid APK, but version is not newer -> verify fails after download
+    log.info("mock serves %s as 9.9.9 (%d bytes)", apk_path, apk_size)
+    app.tap_text("Обновить APK")
+    app.wait_text_contains("Доступна версия 9.9.9", timeout=25)
+    app.tap_button("Обновить")
+    app.wait_text_contains("Не удалось скачать обновление", timeout=30)
+    app.wait_text_contains("Скачанная версия не новее установленной.", timeout=5)
+    app.shot("13_update_downloaded_but_old_version")
+
+    with app.mock.lock:
+        reqs = list(app.mock.download_requests)
+    log.info("download range requests: %s", summarize_payload(reqs, limit=1000))
+    assert len(reqs) >= 3, f"expected several Range chunks for {apk_size} bytes, got {reqs}"
+    assert all(r["status"] == 206 for r in reqs), f"all chunks must use 206: {reqs}"
+    assert sum(r["bytes"] for r in reqs) == apk_size, "chunks must add up to the whole APK"
+    assert reqs[0]["range"] == "bytes=0-32767", reqs[0]
+    assert reqs[1]["range"].startswith("bytes=32768-"), reqs[1]
+    logs = _api_log(app)
+    assert "chunk 1 offset=0 status=206" in logs
+    assert "downloaded " + str(apk_size) + " bytes" in logs
+    app.tap_button("Отменить")
+    app.wait_text("Попытки обновления отменены", timeout=5)
+
+
+def test_update_download_can_be_cancelled_while_hanging(app, installed_apk):
+    """The download dialog has a working Cancel button even if the server stalls."""
+    app.login()
+    time.sleep(2.0)
+    app.mock.latest_version = "9.9.9"
+    app.mock.apk_path = installed_apk["path"]
+    app.mock.download_hang = True
+    app.tap_text("Обновить APK")
+    app.wait_text_contains("Доступна версия 9.9.9", timeout=25)
+    app.tap_button("Обновить")
+    app.wait_text_contains("Скачивание обновления 9.9.9", timeout=15)
+    app.wait_until(lambda: _mock_count(app, "/api/m/app/download") >= 1, timeout=15,
+                   what="hanging download request")
+    app.wait_button("Отмена", timeout=5)
+    app.shot("13_update_downloading_cancel_button")
+    app.tap_button("Отмена")
+    app.wait_text("Скачивание обновления отменено", timeout=10)
+    app.wait_gone("Обновление приложения", timeout=5)
+    assert app.has_button("Обновить APK")
+    requests_after_cancel = _mock_count(app, "/api/m/app/download")
+    app.mock.download_hang = False
+    time.sleep(2.5)
+    assert _mock_count(app, "/api/m/app/download") == requests_after_cancel, \
+        "cancelled download must not be retried automatically"
+    assert not app.d(textContains="Повторная попытка через").exists
+    logs = _sessions_log(app) + _api_log(app)
+    assert "update download cancel requested" in logs
+    app.shot("13_update_download_cancelled")
 
 
 def test_open_session_and_create(app):
@@ -651,6 +717,128 @@ def test_send_large_photo_is_compressed(app):
     app.wait_gone_contains("Фото: 1", timeout=15)
     app.wait_text_contains("[вложений: 1]", timeout=15)
     app.shot("11_large_photo_sent")
+
+
+def test_photo_upload_retries_failed_chunk(app):
+    """A multi-chunk photo survives transient 503 errors on individual chunks."""
+    png = _make_noisy_png(600, 400, seed=11)
+    log.info("generated multi-chunk test PNG: %d bytes", len(png))
+    assert len(png) > 64 * 1024, "photo must need more than one 64 KB chunk"
+    assert len(png) <= 1536 * 1024, "photo should be kept as original PNG"
+    remote = "/sdcard/Download/pocket_retry_photo.png"
+    local = app.shots_dir / "pocket_retry_photo.png"
+    local.write_bytes(png)
+    app.adb.shell(["mkdir", "-p", "/sdcard/Download"])
+    app.adb.shell(["rm", "-f", remote])
+    app.adb.push(str(local), remote)
+    scan = app.adb.shell([
+        "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+        "-d", "file://" + remote,
+    ])
+    log.info("pushed multi-chunk photo %s (%d bytes, sha256=%s); scan: %s",
+             remote, len(png), hashlib.sha256(png).hexdigest()[:12], " ".join((scan or "").split())[:200])
+    time.sleep(1.5)
+
+    app.login()
+    app.tap_text("Активная сессия")
+    app.wait_text("Привет, агент!", timeout=25)
+    app.tap_text("Фото")
+    app.wait_text("Прикрепить фото")
+    app.tap_text("Выбрать из галереи")
+    _pick_from_downloads(app, "pocket_retry_photo")
+    app.wait_text_contains("Фото: 1", timeout=30)
+
+    app.mock.upload_fail_remaining = 2
+    log.info("armed 2 transient chunk upload failures")
+    app.tap_text("Отправить")
+    app.wait_action("send", timeout=60)
+    sent = app.mock.last_send
+    assert sent["sid"] == "ses_active" and sent["text"] == ""
+    assert len(sent["images"]) == 1
+    img = sent["images"][0]
+    assert img["name"] == "pocket_retry_photo.png" and img["mime"] == "image/png"
+    assert img["bytes"] == len(png)
+    assert base64.b64decode(img["base64"]) == png
+    assert img["sha256"] == hashlib.sha256(png).hexdigest()
+
+    with app.mock.lock:
+        fails = [a for a in app.mock.actions if a[0] == "upload_fail"]
+        chunks = [a for a in app.mock.actions if a[0] == "upload_chunk"]
+    expected_chunks = (len(png) + 65535) // 65536
+    log.info("chunk upload stats: failures=%d successful_chunks=%d expected_chunks=%d",
+             len(fails), len(chunks), expected_chunks)
+    assert len(fails) == 2
+    assert len(chunks) == expected_chunks
+    logs = app.shell(["logcat", "-d", "-v", "time", "-s", "PocketSession:V", "PocketApi:V"])
+    assert "failed: HTTP 503" in logs and "retrying" in logs
+    assert "photo uploaded sid=ses_active index=1/1 name=pocket_retry_photo.png" in logs
+    assert "send ok sid=ses_active text_len=0 images=1" in logs
+    app.wait_text_contains("[вложений: 1]", timeout=20)
+    app.wait_gone_contains("Фото: 1", timeout=15)
+    app.shot("11_photo_chunk_retry_sent")
+
+
+def test_stop_works_while_photo_chunk_is_hung(app):
+    """Stop cancels a hung chunk upload, polling continues and retry succeeds."""
+    png = _make_png(64, 48, (200, 120, 30))
+    remote = "/sdcard/Download/pocket_chunk_hang.png"
+    local = app.shots_dir / "pocket_chunk_hang.png"
+    local.write_bytes(png)
+    app.adb.shell(["mkdir", "-p", "/sdcard/Download"])
+    app.adb.shell(["rm", "-f", remote])
+    app.adb.push(str(local), remote)
+    scan = app.adb.shell([
+        "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+        "-d", "file://" + remote,
+    ])
+    log.info("pushed chunk-hang test photo %s (%d bytes); scan: %s",
+             remote, len(png), " ".join((scan or "").split())[:200])
+    time.sleep(1.5)
+
+    app.login()
+    app.tap_text("Активная сессия")
+    app.wait_text("Привет, агент!", timeout=25)
+    app.tap_text("Фото")
+    app.wait_text("Прикрепить фото")
+    app.tap_text("Выбрать из галереи")
+    _pick_from_downloads(app, "pocket_chunk_hang")
+    app.wait_text_contains("Фото: 1", timeout=30)
+
+    app.mock.upload_chunk_hang = True
+    app.tap_text("Отправить")
+    app.wait_text_contains("Отправка фото…", timeout=15)
+    app.wait_until(lambda: app.mock.find_action("upload_chunk_hang") is not None,
+                   timeout=15, what="hung chunk upload received by mock")
+    app.shot("12_upload_chunk_hung")
+
+    def session_gets():
+        return len([r for r in app.mock.requests
+                    if r[0] == "GET" and r[1] == "/api/m/session/ses_active"])
+
+    polls_at_hang = session_gets()
+    app.wait_until(lambda: session_gets() > polls_at_hang, timeout=10,
+                   what="polling to continue while chunk upload is hung")
+    log.info("polling continued while chunk hung: GET session requests %d -> %d",
+             polls_at_hang, session_gets())
+
+    app.tap_text("Стоп")
+    app.wait_until(lambda: app.mock.find_action("interrupt") is not None,
+                   timeout=10, what="interrupt action while chunk is hung")
+    app.wait_text_contains("Выполнение остановлено", timeout=10)
+    app.wait_text("Отправить", timeout=10)
+    with app.mock.lock:
+        assert not any(a[0] == "send" for a in app.mock.actions), \
+            "cancelled chunk upload must not reach /send"
+    app.mock.upload_chunk_hang = False
+    time.sleep(0.8)
+    app.tap_text("Отправить")
+    app.wait_action("send", timeout=25)
+    sent = app.mock.last_send
+    assert sent["text"] == "" and len(sent["images"]) == 1
+    assert base64.b64decode(sent["images"][0]["base64"]) == png
+    app.wait_text_contains("[вложений: 1]", timeout=15)
+    app.wait_gone_contains("Фото: 1", timeout=15)
+    app.shot("12_retry_after_chunk_stop")
 
 
 def test_stop_works_while_photo_send_is_hung(app):

@@ -14,7 +14,7 @@ import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import __version__, config, render, updater
+from . import __version__, config, render, updater, uploads
 from .auth import Auth, cookie_name, parse_cookie
 from .oc import ALLOWED_DECISIONS, OCError, OpenCodeClient
 from .store import Store
@@ -234,10 +234,12 @@ class PocketServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address, store: Store, oc: OpenCodeClient, *, cookie_secure: bool | None = None):
+    def __init__(self, server_address, store: Store, oc: OpenCodeClient, *, cookie_secure: bool | None = None,
+                 upload_store: uploads.UploadStore | None = None):
         self.store = store
         self.auth = Auth(store)
         self.oc = oc
+        self.uploads = upload_store or uploads.UploadStore()
         self.cookie_secure = config.cookie_secure() if cookie_secure is None else cookie_secure
         super().__init__(server_address, PocketHandler)
 
@@ -341,6 +343,86 @@ class PocketHandler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
+    @staticmethod
+    def _parse_range(header: str | None, size: int):
+        """Parses a single ``bytes=`` range -> (start, end) or 'invalid' or None."""
+        if not header:
+            return None
+        value = header.strip()
+        if not value.lower().startswith("bytes=") or "," in value:
+            return None
+        spec = value[6:].strip()
+        if "-" not in spec:
+            return "invalid"
+        first, last = spec.split("-", 1)
+        first, last = first.strip(), last.strip()
+        try:
+            if first == "":
+                if not last.isdigit():
+                    return "invalid"
+                suffix = int(last)
+                if suffix <= 0:
+                    return "invalid"
+                start = max(0, size - suffix)
+                end = size - 1
+            else:
+                if not first.isdigit() or (last != "" and not last.isdigit()):
+                    return "invalid"
+                start = int(first)
+                end = int(last) if last != "" else size - 1
+        except ValueError:
+            return "invalid"
+        if start >= size or end < start:
+            return "invalid"
+        return start, min(end, size - 1)
+
+    def _send_apk_file(self, path, release: dict) -> None:
+        size = path.stat().st_size
+        parsed = self._parse_range(self.headers.get("Range"), size)
+        if parsed == "invalid":
+            self._send(
+                416, b"", content_type=None,
+                extra_headers={"Content-Range": f"bytes */{size}", "Accept-Ranges": "bytes"},
+            )
+            return
+        if parsed is None:
+            status, start, end = 200, 0, size - 1
+        else:
+            status, (start, end) = 206, parsed
+        length = end - start + 1
+        etag = '"' + str(release.get("sha256") or "")[:64] + '"'
+        filename = str(release.get("asset_name") or "opencode-pocket.apk")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/vnd.android.package-archive")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("ETag", etag)
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        sent = 0
+        try:
+            with path.open("rb") as fh:
+                fh.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = fh.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    sent += len(chunk)
+                    remaining -= len(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionError, OSError):
+            pass
+        self._log_api(
+            f"apk sent: status={status} start={start} end={end} bytes={sent}/{length} total={size}"
+        )
+        self._finish_response()
+
     def _html(self, status: int, text: str, cookies: list[str] | None = None) -> None:
         self._send(status, text.encode("utf-8"), cookies=cookies)
 
@@ -420,6 +502,39 @@ class PocketHandler(BaseHTTPRequestHandler):
             self._json(400, {"error": "bad json"})
             return None
         return data
+
+    def _read_raw(self, max_bytes: int) -> bytes | None:
+        """Reads a bounded binary body (one photo chunk) with a socket timeout."""
+        path = urllib.parse.urlsplit(self.path or "").path
+        try:
+            length = int(self.headers.get("Content-Length") or -1)
+        except ValueError:
+            length = -1
+        if length <= 0 or length > max_bytes:
+            self._log_api(f"raw rejected: content-length={length} limit={max_bytes} path={path}")
+            self._json(413 if length > max_bytes else 400, {"error": "bad chunk size"})
+            return None
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype and ctype not in ("application/octet-stream", "image/jpeg", "image/png",
+                                   "image/gif", "image/webp"):
+            self._log_api(f"raw rejected: content-type={ctype!r} path={path}")
+            self._json(415, {"error": "expected application/octet-stream"})
+            return None
+        try:
+            self.connection.settimeout(30.0)
+        except OSError:
+            pass
+        try:
+            raw = self.rfile.read(length)
+        except (TimeoutError, socket.timeout, OSError) as exc:
+            self._log_api(f"raw read timeout: bytes_expected={length} path={path} error={exc}")
+            self._json(408, {"error": "chunk read timeout"})
+            return None
+        if len(raw) != length:
+            self._log_api(f"raw short read: got={len(raw)} expected={length} path={path}")
+            self._json(400, {"error": "short chunk"})
+            return None
+        return raw
 
     def _session(self) -> dict | None:
         token = parse_cookie(self.headers.get("Cookie"), cookie_name())
@@ -739,6 +854,75 @@ class PocketHandler(BaseHTTPRequestHandler):
             return
 
         try:
+            upload_init = re.match(r"^/api/m/session/([^/]+)/upload/init$", path)
+            if upload_init and method == "POST":
+                sid = upload_init.group(1)
+                if not SID_RE.match(sid):
+                    self._json(404, {"error": "not found"})
+                    return
+                data = self._read_json()
+                if data is None:
+                    return
+                try:
+                    result = self.server.uploads.init(
+                        sid, data.get("name"), data.get("mime"), data.get("size"), data.get("sha256"),
+                    )
+                except uploads.UploadError as exc:
+                    self._log_api(f"upload init rejected sid={sid} error={exc.message!r}")
+                    self._json(exc.status, {"error": exc.message, **exc.extra})
+                    return
+                self._log_api(
+                    f"upload init sid={sid} id={result['upload_id']} size={result['size']} "
+                    f"chunk_size={result['chunk_size']}"
+                )
+                self._json(200, result)
+                return
+
+            upload_chunk = re.match(r"^/api/m/session/([^/]+)/upload/([A-Za-z0-9_-]{16,64})$", path)
+            if upload_chunk and method == "POST":
+                sid = upload_chunk.group(1)
+                upload_id = upload_chunk.group(2)
+                if not SID_RE.match(sid):
+                    self._json(404, {"error": "not found"})
+                    return
+                try:
+                    offset = int(param("offset"))
+                except (TypeError, ValueError):
+                    offset = -1
+                if offset < 0:
+                    self._json(400, {"error": "Некорректное смещение загрузки."})
+                    return
+                raw = self._read_raw(uploads.MAX_UPLOAD_CHUNK_BYTES)
+                if raw is None:
+                    return
+                try:
+                    result = self.server.uploads.put_chunk(sid, upload_id, offset, raw)
+                except uploads.UploadError as exc:
+                    self._log_api(
+                        f"upload chunk rejected sid={sid} id={upload_id} offset={offset} "
+                        f"bytes={len(raw)} status={exc.status} error={exc.message!r}"
+                    )
+                    self._json(exc.status, {"error": exc.message, **exc.extra})
+                    return
+                self._log_api(
+                    f"upload chunk sid={sid} id={upload_id} offset={offset} bytes={len(raw)} "
+                    f"received={result['received']}/{result['size']}"
+                )
+                self._json(200, result)
+                return
+
+            upload_status = re.match(r"^/api/m/session/([^/]+)/upload/([A-Za-z0-9_-]{16,64})$", path)
+            if upload_status and method == "GET":
+                sid = upload_status.group(1)
+                upload_id = upload_status.group(2)
+                try:
+                    result = self.server.uploads.status(sid, upload_id)
+                except uploads.UploadError as exc:
+                    self._json(exc.status, {"error": exc.message, **exc.extra})
+                    return
+                self._json(200, result)
+                return
+
             if path == "/api/m/me" and method == "GET":
                 self._json(200, {
                     "sid": session["sid"], "name": session.get("name") or "",
@@ -752,6 +936,9 @@ class PocketHandler(BaseHTTPRequestHandler):
                 except updater.UpdateError as exc:
                     self._json(502, {"error": str(exc)})
                     return
+                cached = updater.cached_apk_path(rel) is not None
+                if not cached:
+                    updater.prefetch_apk(rel)
                 self._json(200, {
                     "latest_version": rel["version"],
                     "latest_tag": rel["tag"],
@@ -760,6 +947,7 @@ class PocketHandler(BaseHTTPRequestHandler):
                     "sha256": rel["sha256"],
                     "page_url": rel["page_url"],
                     "download": "/api/m/app/download",
+                    "apk_cached": cached,
                     "server_version": __version__,
                 })
                 return
@@ -767,15 +955,11 @@ class PocketHandler(BaseHTTPRequestHandler):
             if path == "/api/m/app/download" and method == "GET":
                 try:
                     rel = updater.fetch_latest_release()
-                    data = updater.download_apk(rel)
+                    apk_path = updater.get_apk_file(rel)
                 except updater.UpdateError as exc:
                     self._json(502, {"error": str(exc)})
                     return
-                self._send(
-                    200, data,
-                    content_type="application/vnd.android.package-archive",
-                    extra_headers={"Content-Disposition": f'attachment; filename="{rel["asset_name"]}"'},
-                )
+                self._send_apk_file(apk_path, rel)
                 return
 
             if path == "/api/m/sessions" and method == "GET":
@@ -985,6 +1169,20 @@ class PocketHandler(BaseHTTPRequestHandler):
                             self._log_api(f"send rejected sid={sid} text_len={len(text)} error={image_error!r}")
                             self._json(400, {"error": image_error})
                             return
+                        uploaded_ids: list[str] = []
+                        if data.get("uploads") is not None:
+                            try:
+                                up_files, up_summary, uploaded_ids = self.server.uploads.claim(
+                                    sid, data.get("uploads"), existing_count=len(files),
+                                )
+                            except uploads.UploadError as exc:
+                                self._log_api(
+                                    f"send rejected sid={sid} text_len={len(text)} uploads_error={exc.message!r}"
+                                )
+                                self._json(exc.status, {"error": exc.message})
+                                return
+                            files.extend(up_files)
+                            image_summary.extend(up_summary)
                         if not text and not files:
                             self._json(400, {"error": "Пустое сообщение"})
                             return
@@ -1002,15 +1200,21 @@ class PocketHandler(BaseHTTPRequestHandler):
                             raise
                         elapsed_ms = int((time.monotonic() - started) * 1000)
                         if files:
-                            desc = ", ".join(
-                                f"{item['name']} {item['mime']} {item['bytes']}B (b64 {item['b64_bytes']}B)"
-                                for item in image_summary
-                            )
+                            parts = []
+                            for item in image_summary:
+                                if "b64_bytes" in item:
+                                    parts.append(
+                                        f"{item['name']} {item['mime']} {item['bytes']}B (b64 {item['b64_bytes']}B)"
+                                    )
+                                else:
+                                    parts.append(f"{item['name']} {item['mime']} {item['bytes']}B (chunked)")
+                            desc = ", ".join(parts)
                             self._log_api(
                                 f"send ok sid={sid} text_len={len(text)} images={len(files)} [{desc}] {elapsed_ms}ms"
                             )
                         else:
                             self._log_api(f"send ok sid={sid} text_len={len(text)} images=0 {elapsed_ms}ms")
+                        self.server.uploads.cleanup(uploaded_ids)
                         self._json(200, {"ok": True, "images": len(files)})
                         return
                     if action == "interrupt":

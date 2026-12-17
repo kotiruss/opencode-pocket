@@ -16,6 +16,8 @@ import binascii
 import hashlib
 import json
 import logging
+import re
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,7 +33,7 @@ MAX_IMAGES = 4
 PROMPT_MAX = 20000
 IMAGE_MIMES = ("image/jpeg", "image/png", "image/gif", "image/webp")
 TOKEN = "test-token-0123456789"
-INSTALLED_VERSION = "0.3.8"
+INSTALLED_VERSION = "0.3.9"
 SID_RE = r"^[A-Za-z0-9_-]+$"
 APK_PACKAGE = "com.opencode.pocket"
 
@@ -136,15 +138,21 @@ class MockPocket:
         self.update_check_delay = update_check_delay
         self.update_fail_remaining = 0  # >0: fail N checks, -1: fail forever
         self.download_fail_remaining = 0
+        self.download_hang = False  # True: hold /app/download before sending the body
+        self.download_requests = []  # dicts: range, status, bytes
+        self.upload_fail_remaining = 0  # >0: fail N photo chunk requests with 503
+        self.upload_chunk_hang = False  # True: hold photo chunk responses
         self.send_hang = False  # True: hold /send responses (test hung uploads)
         self.lock = threading.Lock()
         self.sessions = initial_sessions()
         self.session_items = {}
+        self.uploads = {}
         self.last_send = None
         self.login_calls = []
         self.actions = []
         self.requests = []
         self._next_id = 1
+        self._next_upload_id = 1
         self._server = None
         self._thread = None
         self.port = port
@@ -181,8 +189,14 @@ class MockPocket:
             self.requests.clear()
             self.update_fail_remaining = 0
             self.download_fail_remaining = 0
+            self.download_hang = False
+            self.download_requests.clear()
+            self.upload_fail_remaining = 0
+            self.upload_chunk_hang = False
             self.send_hang = False
+            self.uploads.clear()
             self._next_id = 1
+            self._next_upload_id = 1
         log.debug("mock state reset")
 
     def session(self, sid):
@@ -274,7 +288,7 @@ class MockPocket:
             "sha256": sha,
             "page_url": f"https://github.com/kotiruss/opencode-pocket/releases/tag/v{self.latest_version}",
             "download": "/api/m/app/download",
-            "server_version": "0.5.8",
+            "server_version": "0.5.9",
         }
 
     def _apk_bytes(self):
@@ -309,8 +323,20 @@ class _MockHandler(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             self.wfile.write(raw)
-        except (BrokenPipeError, ConnectionResetError):
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
             pass
+        # Send FIN and let the peer drain, like the real Pocket server. Closing
+        # the socket immediately after a large 206 body can reset the connection
+        # on Windows/emulator NAT and truncate the response.
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+            self.connection.settimeout(1.0)
+            while self.connection.recv(4096):
+                pass
+        except OSError:
+            pass
+        self.close_connection = True
 
     def _error(self, status, message):
         self._send(status, {"error": message})
@@ -325,6 +351,13 @@ class _MockHandler(BaseHTTPRequestHandler):
         except Exception:
             return None
         return data if isinstance(data, dict) else None
+
+    def _read_raw(self):
+        length = int(self.headers.get("Content-Length") or -1)
+        if length <= 0 or length > 256 * 1024:
+            return None
+        raw = self.rfile.read(length)
+        return raw if len(raw) == length else None
 
     def _authorized(self):
         header = self.headers.get("Authorization") or ""
@@ -432,9 +465,12 @@ class _MockHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/m/app/download" and method == "GET":
+            range_header = self.headers.get("Range") or ""
             if self.mock.download_fail_remaining != 0:
                 if self.mock.download_fail_remaining > 0:
                     self.mock.download_fail_remaining -= 1
+                with self.mock.lock:
+                    self.mock.download_requests.append({"range": range_header, "status": 503, "bytes": 0})
                 self._error(503, "mock update download failure")
                 return
             if self.mock.latest_version == self.mock.installed_version:
@@ -444,9 +480,58 @@ class _MockHandler(BaseHTTPRequestHandler):
             if not apk:
                 self._error(404, "update APK is not configured")
                 return
-            name = f"opencode-pocket-{self.mock.latest_version}.apk"
-            self._send(200, raw=apk, content_type="application/vnd.android.package-archive",
-                       extra_headers={"Content-Disposition": f'attachment; filename="{name}"'})
+            if self.mock.download_hang:
+                log.info("download hang begin range=%r", range_header)
+                deadline = time.time() + 20
+                while self.mock.download_hang and time.time() < deadline:
+                    time.sleep(0.1)
+                log.info("download hang end")
+            size = len(apk)
+            start, end, status = 0, size - 1, 200
+            extra = {
+                "Accept-Ranges": "bytes",
+                "Content-Disposition": f'attachment; filename="opencode-pocket-{self.mock.latest_version}.apk"',
+            }
+            if range_header:
+                spec = range_header.strip()
+                if spec.lower().startswith("bytes=") and "," not in spec and "-" in spec[6:]:
+                    first, last = spec[6:].split("-", 1)
+                    try:
+                        if first.strip() == "":
+                            suffix = int(last.strip())
+                            start = max(0, size - suffix)
+                            end = size - 1
+                        else:
+                            start = int(first.strip())
+                            end = int(last.strip()) if last.strip() else size - 1
+                        end = min(end, size - 1)
+                        if start < 0 or start >= size or end < start:
+                            raise ValueError("unsatisfiable")
+                        status = 206
+                        extra["Content-Range"] = f"bytes {start}-{end}/{size}"
+                    except (ValueError, TypeError):
+                        with self.mock.lock:
+                            self.mock.download_requests.append({"range": range_header, "status": 416, "bytes": 0})
+                        self._send(416, raw=b"", content_type=None,
+                                   extra_headers={"Content-Range": f"bytes */{size}"})
+                        return
+                else:
+                    with self.mock.lock:
+                        self.mock.download_requests.append({"range": range_header, "status": 200, "bytes": len(apk)})
+                    self._send(200, raw=apk, content_type="application/vnd.android.package-archive",
+                               extra_headers=extra)
+                    return
+            body = apk[start:end + 1]
+            with self.mock.lock:
+                self.mock.download_requests.append({"range": range_header, "status": status, "bytes": len(body)})
+            self._send(status, raw=body, content_type="application/vnd.android.package-archive",
+                       extra_headers=extra)
+            return
+
+        upload_parts = [unquote(p) for p in path.split("/") if p]
+        if (len(upload_parts) == 6 and upload_parts[:3] == ["api", "m", "session"]
+                and upload_parts[4] == "upload"):
+            self._upload_route(method, upload_parts[3], upload_parts[5], query)
             return
 
         if path.startswith("/api/m/session/"):
@@ -553,6 +638,112 @@ class _MockHandler(BaseHTTPRequestHandler):
         else:
             self._error(404, "not found")
 
+    def _upload_route(self, method, sid, target, query):
+        mock = self.mock
+        with mock.lock:
+            exists = any(s["id"] == sid for s in mock.sessions)
+        if not exists:
+            self._error(404, "session not found")
+            return
+        if target == "init" and method == "POST":
+            data = self._read_json()
+            if data is None:
+                self._error(400, "bad json")
+                return
+            mime = str(data.get("mime") or "").strip().lower()
+            if mime == "image/jpg":
+                mime = "image/jpeg"
+            if mime not in IMAGE_MIMES:
+                self._error(400, "Неподдерживаемый формат изображения. Можно JPEG, PNG, GIF или WebP.")
+                return
+            try:
+                size = int(data.get("size") or 0)
+            except (TypeError, ValueError):
+                size = -1
+            if size <= 0 or size > 10 * 1024 * 1024:
+                self._error(400, "Некорректный размер изображения.")
+                return
+            name = str(data.get("name") or "").strip().replace("\\", "/").rsplit("/", 1)[-1][:120]
+            if not name:
+                name = "photo." + {"image/jpeg": "jpg", "image/png": "png",
+                                   "image/gif": "gif", "image/webp": "webp"}[mime]
+            with mock.lock:
+                uid = f"upload{mock._next_upload_id:04d}abcdefghij"
+                mock._next_upload_id += 1
+                mock.uploads[uid] = {
+                    "sid": sid, "name": name, "mime": mime, "size": size,
+                    "sha256": str(data.get("sha256") or "").strip().lower(),
+                    "data": bytearray(), "received": 0,
+                }
+                mock.actions.append(("upload_init", sid, uid, name, size))
+            log.info("upload init sid=%s id=%s name=%r mime=%s size=%d", sid, uid, name, mime, size)
+            self._send(200, {"ok": True, "upload_id": uid, "chunk_size": 65536,
+                             "received": 0, "size": size})
+            return
+        if target == "init":
+            self._error(405, "method not allowed")
+            return
+        with mock.lock:
+            rec = mock.uploads.get(target)
+        if rec is None or rec["sid"] != sid:
+            self._error(404, "upload not found")
+            return
+        if method == "GET":
+            self._send(200, {"ok": True, "upload_id": target, "received": rec["received"],
+                             "size": rec["size"], "complete": rec["received"] == rec["size"]})
+            return
+        if method != "POST":
+            self._error(405, "method not allowed")
+            return
+        raw = self._read_raw()
+        if raw is None:
+            self._error(400, "bad chunk")
+            return
+        try:
+            offset = int((query.get("offset") or ["-1"])[0])
+        except ValueError:
+            offset = -1
+        if offset < 0:
+            self._error(400, "Некорректное смещение загрузки.")
+            return
+        if mock.upload_fail_remaining != 0:
+            with mock.lock:
+                if mock.upload_fail_remaining > 0:
+                    mock.upload_fail_remaining -= 1
+                mock.actions.append(("upload_fail", sid, target, offset))
+            log.info("upload chunk simulated failure sid=%s id=%s offset=%d bytes=%d",
+                     sid, target, offset, len(raw))
+            self._error(503, "mock upload chunk failure")
+            return
+        if mock.upload_chunk_hang:
+            with mock.lock:
+                mock.actions.append(("upload_chunk_hang", sid, target, offset))
+            log.info("upload chunk hung sid=%s id=%s offset=%d for test", sid, target, offset)
+            deadline = time.time() + 25
+            while mock.upload_chunk_hang and time.time() < deadline:
+                time.sleep(0.1)
+            log.info("upload chunk unblocked sid=%s id=%s hang=%s", sid, target, mock.upload_chunk_hang)
+        with mock.lock:
+            rec = mock.uploads.get(target)
+            if rec is None or rec["sid"] != sid:
+                self._error(404, "upload not found")
+                return
+            if offset > rec["received"] or offset + len(raw) > rec["size"]:
+                self._error(409, "Пропущен предыдущий фрагмент.")
+                return
+            data = rec["data"]
+            if len(data) < offset + len(raw):
+                data.extend(b"\x00" * (offset + len(raw) - len(data)))
+            data[offset:offset + len(raw)] = raw
+            rec["received"] = max(rec["received"], offset + len(raw))
+            mock.actions.append(("upload_chunk", sid, target, offset, len(raw)))
+            received = rec["received"]
+            size = rec["size"]
+        log.info("upload chunk sid=%s id=%s offset=%d bytes=%d received=%d/%d",
+                 sid, target, offset, len(raw), received, size)
+        self._send(200, {"ok": True, "upload_id": target, "received": received,
+                         "size": size, "complete": received == size})
+
     def _send_message(self, sid, data):
         mock = self.mock
         text = str(data.get("text") or "").strip()
@@ -605,6 +796,38 @@ class _MockHandler(BaseHTTPRequestHandler):
                 "bytes": len(raw),
                 "sha256": hashlib.sha256(raw).hexdigest(),
             })
+        raw_uploads = data.get("uploads")
+        upload_ids = []
+        if raw_uploads is not None:
+            if not isinstance(raw_uploads, list):
+                self._error(400, "Некорректный список загрузок.")
+                return
+            if len(images) + len(raw_uploads) > MAX_IMAGES:
+                self._error(400, f"Слишком много изображений (максимум {MAX_IMAGES})")
+                return
+            for raw_uid in raw_uploads:
+                uid = str(raw_uid or "")
+                with mock.lock:
+                    rec = mock.uploads.get(uid)
+                if rec is None or rec["sid"] != sid:
+                    self._error(404, "Загрузка не найдена.")
+                    return
+                if rec["received"] != rec["size"] or len(rec["data"]) != rec["size"]:
+                    self._error(409, "Фото загружено не полностью. Повторите отправку.")
+                    return
+                raw = bytes(rec["data"])
+                expected = rec.get("sha256") or ""
+                if expected and hashlib.sha256(raw).hexdigest() != expected:
+                    self._error(400, "Контрольная сумма фото не совпала. Прикрепите фото заново.")
+                    return
+                images.append({
+                    "name": rec["name"],
+                    "mime": rec["mime"],
+                    "base64": base64.b64encode(raw).decode("ascii"),
+                    "bytes": len(raw),
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                })
+                upload_ids.append(uid)
         if not text and not images:
             log.info("action send rejected sid=%s: empty message", sid)
             self._error(400, "Пустое сообщение")
@@ -632,6 +855,8 @@ class _MockHandler(BaseHTTPRequestHandler):
                 "text": message_text,
                 "status": "",
             })
+            for uid in upload_ids:
+                mock.uploads.pop(uid, None)
         log.info("action send sid=%s text=%r images=%d %s", sid, text[:200], len(images),
                  summarize_payload(summary))
         if mock.send_hang:

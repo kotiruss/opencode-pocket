@@ -112,7 +112,8 @@ final class UpdateManager {
     }
 
     /** Downloads the APK via the Pocket server, verifies it and returns the saved file. */
-    static File download(Context c, String baseUrl, String token, Info info, ApiClient.DownloadProgress progress) throws ApiException {
+    static File download(Context c, String baseUrl, String token, Info info, ApiClient.DownloadProgress progress,
+                         ApiClient.CancelToken cancel) throws ApiException {
         File dir = ApkProvider.updateDir(c);
         if (!dir.isDirectory() && !dir.mkdirs()) {
             throw new ApiException(0, "Не удалось создать папку для обновления.");
@@ -129,7 +130,7 @@ final class UpdateManager {
         File part = new File(dir, name + ".part");
         File dest = new File(dir, name);
         try {
-            ApiClient.download(baseUrl, token, info.downloadPath, part, progress);
+            ApiClient.download(baseUrl, token, info.downloadPath, part, info.size, progress, cancel);
             verifyDownloadedApk(c, part, info);
             if (dest.exists()) {
                 dest.delete();

@@ -20,7 +20,6 @@ import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.text.TextUtils;
-import android.util.Base64;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
@@ -38,6 +37,7 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -64,7 +64,8 @@ public class SessionActivity extends Activity {
     private static final class PendingImage {
         String name;
         String mime;
-        String base64;
+        byte[] data;
+        String sha256;
         int bytes;
     }
 
@@ -479,7 +480,7 @@ public class SessionActivity extends Activity {
                         PendingImage img = readImage(uri);
                         loaded.add(img);
                         Log.i(TAG, "image ready name=" + img.name + " mime=" + img.mime
-                                + " bytes=" + img.bytes + " b64_chars=" + img.base64.length());
+                                + " bytes=" + img.bytes + " sha256=" + img.sha256.substring(0, 12));
                     } catch (Throwable t) {
                         String msg = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
                         errors.add(msg);
@@ -607,7 +608,8 @@ public class SessionActivity extends Activity {
                 img.mime = sniffed;
                 img.name = name;
                 img.bytes = original.length;
-                img.base64 = Base64.encodeToString(original, Base64.NO_WRAP);
+                img.data = original;
+                img.sha256 = sha256Hex(original);
                 Log.i(TAG, "image kept original bytes=" + original.length);
                 return img;
             }
@@ -707,10 +709,26 @@ public class SessionActivity extends Activity {
         String stem = dot > 0 ? name.substring(0, dot) : name;
         img.name = stem + ".jpg";
         img.bytes = jpeg.length;
-        img.base64 = Base64.encodeToString(jpeg, Base64.NO_WRAP);
+        img.data = jpeg;
+        img.sha256 = sha256Hex(jpeg);
         Log.i(TAG, "image converted size=" + outW + "x" + outH + " sample=" + sample
                 + " jpeg_bytes=" + jpeg.length + " orientation=" + orientation);
         return img;
+    }
+
+    private static String sha256Hex(byte[] data) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(data);
+            char[] hex = "0123456789abcdef".toCharArray();
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                sb.append(hex[(b >> 4) & 0xF]).append(hex[b & 0xF]);
+            }
+            return sb.toString();
+        } catch (Throwable e) {
+            return "";
+        }
     }
 
     private static Bitmap applyOrientation(Bitmap bitmap, int orientation) {
@@ -1614,6 +1632,34 @@ public class SessionActivity extends Activity {
         }
     }
 
+    /** Перезапускает таймер простоя отправки (сбрасывается на каждом чанке фото). */
+    private void touchSendWatchdog(final int seq, final ApiClient.CancelToken cancel, final int sentImages) {
+        if (seq != sendSeq || !sending) {
+            return;
+        }
+        if (sendWatchdog != null) {
+            ui.removeCallbacks(sendWatchdog);
+        }
+        final long timeoutMs = sentImages > 0 ? SEND_PHOTO_TIMEOUT_MS : SEND_TEXT_TIMEOUT_MS;
+        final long timeoutSec = timeoutMs / 1000;
+        final Runnable watchdog = new Runnable() {
+            public void run() {
+                if (seq != sendSeq || !sending) {
+                    return;
+                }
+                String msg = "Сервер не ответил за " + timeoutSec + " с. Отправка отменена.";
+                Log.w(TAG, "send timeout sid=" + sid + " images=" + sentImages + " idle_ms=" + timeoutMs);
+                sendSeq++;
+                clearSendWatchdog();
+                cancel.cancel(msg);
+                setSendingUi(false);
+                setStatus(Ui.COLOR_ERR, "Не отправлено: " + msg + " Нажмите «Отправить» ещё раз.");
+            }
+        };
+        sendWatchdog = watchdog;
+        ui.postDelayed(watchdog, timeoutMs);
+    }
+
     private void sendPrompt() {
         if (sending) {
             Toast.makeText(this, "Предыдущее сообщение ещё отправляется…", Toast.LENGTH_SHORT).show();
@@ -1624,92 +1670,179 @@ public class SessionActivity extends Activity {
             Toast.makeText(this, "Фото ещё обрабатывается…", Toast.LENGTH_SHORT).show();
             return;
         }
-        String text = input.getText() == null ? "" : input.getText().toString().trim();
+        final String text = input.getText() == null ? "" : input.getText().toString().trim();
         if (text.length() == 0 && attachments.isEmpty()) {
             Toast.makeText(this, "Введите текст или прикрепите фото", Toast.LENGTH_SHORT).show();
             return;
         }
         setSendingUi(true);
-        final int sentImages = attachments.size();
+        final ArrayList<PendingImage> images = new ArrayList<PendingImage>(attachments);
+        final int sentImages = images.size();
         final int sentTextLen = text.length();
         final int seq = ++sendSeq;
         final ApiClient.CancelToken cancel = new ApiClient.CancelToken();
         activeSendCancel = cancel;
-        final long timeoutMs = sentImages > 0 ? SEND_PHOTO_TIMEOUT_MS : SEND_TEXT_TIMEOUT_MS;
-        final long timeoutSec = timeoutMs / 1000;
         setStatus(Ui.COLOR_MUTED, sentImages > 0 ? "Отправка фото…" : "Отправка…");
-        final Runnable watchdog = new Runnable() {
+        touchSendWatchdog(seq, cancel, sentImages);
+        final String base = Prefs.getBaseUrl(this);
+        final String token = Prefs.getToken(this);
+        if (sentImages > 0) {
+            StringBuilder logNames = new StringBuilder();
+            for (int i = 0; i < images.size(); i++) {
+                PendingImage img = images.get(i);
+                if (i > 0) {
+                    logNames.append(", ");
+                }
+                logNames.append(img.name).append(' ').append(img.mime).append(' ').append(img.bytes).append('B');
+            }
+            Log.i(TAG, "send sid=" + sid + " text_len=" + sentTextLen + " images=" + sentImages
+                    + " [" + logNames + "]");
+        } else {
+            Log.i(TAG, "send sid=" + sid + " text_len=" + sentTextLen + " images=0");
+        }
+        if (io.isShutdown()) {
+            return;
+        }
+        io.execute(new Runnable() {
             public void run() {
-                if (seq != sendSeq || !sending) {
+                try {
+                    JSONObject body = new JSONObject();
+                    body.put("text", text);
+                    if (sentImages > 0) {
+                        int totalBytes = 0;
+                        for (int i = 0; i < images.size(); i++) {
+                            totalBytes += images.get(i).data.length;
+                        }
+                        int doneBytes = 0;
+                        JSONArray uploadsArr = new JSONArray();
+                        for (int index = 0; index < images.size(); index++) {
+                            if (cancel.isCancelled()) {
+                                throw new ApiException(0, cancel.reason());
+                            }
+                            final PendingImage img = images.get(index);
+                            final int photoIndex = index;
+                            final int photoBaseBytes = doneBytes;
+                            postSendProgress(seq, cancel, sentImages, photoIndex, photoBaseBytes, totalBytes, true);
+                            JSONObject init = new JSONObject();
+                            init.put("name", img.name);
+                            init.put("mime", img.mime);
+                            init.put("size", img.bytes);
+                            init.put("sha256", img.sha256 == null ? "" : img.sha256);
+                            JSONObject initRes = ApiClient.request(
+                                    "POST", base, token,
+                                    "/api/m/session/" + ApiClient.urlEncode(sid) + "/upload/init",
+                                    init, cancel);
+                            String uploadId = initRes.optString("upload_id", "");
+                            if (uploadId.length() == 0) {
+                                throw new ApiException(0, "Сервер не выдал идентификатор загрузки фото.");
+                            }
+                            int chunkSize = initRes.optInt("chunk_size", 65536);
+                            if (chunkSize < 1024 || chunkSize > 256 * 1024) {
+                                chunkSize = 65536;
+                            }
+                            int offset = 0;
+                            while (offset < img.data.length) {
+                                if (cancel.isCancelled()) {
+                                    throw new ApiException(0, cancel.reason());
+                                }
+                                postSendProgress(seq, cancel, sentImages, photoIndex,
+                                        photoBaseBytes + offset, totalBytes, false);
+                                int len = Math.min(chunkSize, img.data.length - offset);
+                                JSONObject chunkRes = ApiClient.uploadChunk(
+                                        base, token,
+                                        "/api/m/session/" + ApiClient.urlEncode(sid)
+                                                + "/upload/" + ApiClient.urlEncode(uploadId)
+                                                + "?offset=" + offset,
+                                        img.data, offset, len, cancel);
+                                int next = chunkRes.optInt("received", offset + len);
+                                offset = Math.max(offset + len, Math.min(next, img.data.length));
+                                postSendProgress(seq, cancel, sentImages, photoIndex,
+                                        photoBaseBytes + offset, totalBytes, false);
+                            }
+                            doneBytes += img.data.length;
+                            uploadsArr.put(uploadId);
+                            Log.i(TAG, "photo uploaded sid=" + sid + " index=" + (index + 1) + "/"
+                                    + sentImages + " name=" + img.name + " bytes=" + img.bytes
+                                    + " chunks=" + ((img.data.length + chunkSize - 1) / chunkSize));
+                        }
+                        body.put("uploads", uploadsArr);
+                    }
+                    final JSONObject res = ApiClient.request(
+                            "POST", base, token,
+                            "/api/m/session/" + ApiClient.urlEncode(sid) + "/send",
+                            body, cancel);
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            if (seq != sendSeq) {
+                                return;
+                            }
+                            sendSeq++;
+                            clearSendWatchdog();
+                            setSendingUi(false);
+                            input.setText("");
+                            attachments.clear();
+                            updateAttachUi();
+                            Log.i(TAG, "send ok sid=" + sid + " text_len=" + sentTextLen + " images=" + sentImages);
+                            setStatus(Ui.COLOR_OK, "Отправлено. Агент отвечает…");
+                            pollSoon(1200);
+                        }
+                    });
+                } catch (final ApiException e) {
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            if (seq != sendSeq) {
+                                return;
+                            }
+                            sendSeq++;
+                            clearSendWatchdog();
+                            setSendingUi(false);
+                            if (e.status == 401) {
+                                handleUnauthorized();
+                                return;
+                            }
+                            Log.w(TAG, "send failed sid=" + sid + " status=" + e.status + " message=" + e.getMessage());
+                            setStatus(Ui.COLOR_ERR, "Не отправлено: " + e.getMessage());
+                        }
+                    });
+                } catch (final Throwable t) {
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            if (seq != sendSeq) {
+                                return;
+                            }
+                            sendSeq++;
+                            clearSendWatchdog();
+                            setSendingUi(false);
+                            Log.e(TAG, "send error", t);
+                            setStatus(Ui.COLOR_ERR, "Не отправлено: " + t.getClass().getSimpleName());
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    /** Updates upload progress and resets the idle watchdog; always called on the UI thread. */
+    private void postSendProgress(final int seq, final ApiClient.CancelToken cancel, final int sentImages,
+                                  final int photoIndex, final int sentBytes, final int totalBytes,
+                                  final boolean startingPhoto) {
+        runOnUiThread(new Runnable() {
+            public void run() {
+                if (seq != sendSeq || !sending || cancel.isCancelled()) {
                     return;
                 }
-                String msg = "Сервер не ответил за " + timeoutSec + " с. Отправка отменена.";
-                Log.w(TAG, "send timeout sid=" + sid + " images=" + sentImages + " after_ms=" + timeoutMs);
-                sendSeq++;
-                clearSendWatchdog();
-                cancel.cancel(msg);
-                setSendingUi(false);
-                setStatus(Ui.COLOR_ERR, "Не отправлено: " + msg + " Нажмите «Отправить» ещё раз.");
+                touchSendWatchdog(seq, cancel, sentImages);
+                int pct = totalBytes > 0 ? (int) Math.min(100L, sentBytes * 100L / totalBytes) : 0;
+                String prefix = sentImages > 1
+                        ? "Отправка фото " + (photoIndex + 1) + "/" + sentImages + "… "
+                        : "Отправка фото… ";
+                if (startingPhoto && sentImages == 1 && pct == 0) {
+                    setStatus(Ui.COLOR_MUTED, "Отправка фото…");
+                } else {
+                    setStatus(Ui.COLOR_MUTED, prefix + pct + "%");
+                }
             }
-        };
-        sendWatchdog = watchdog;
-        ui.postDelayed(watchdog, timeoutMs);
-        try {
-            JSONObject body = new JSONObject();
-            body.put("text", text);
-            if (!attachments.isEmpty()) {
-                JSONArray arr = new JSONArray();
-                StringBuilder logNames = new StringBuilder();
-                for (int i = 0; i < attachments.size(); i++) {
-                    PendingImage img = attachments.get(i);
-                    JSONObject o = new JSONObject();
-                    o.put("name", img.name);
-                    o.put("mime", img.mime);
-                    o.put("data", img.base64);
-                    arr.put(o);
-                    if (i > 0) {
-                        logNames.append(", ");
-                    }
-                    logNames.append(img.name).append(' ').append(img.mime).append(' ').append(img.bytes).append('B');
-                }
-                body.put("images", arr);
-                Log.i(TAG, "send sid=" + sid + " text_len=" + sentTextLen + " images=" + arr.length()
-                        + " [" + logNames + "]");
-            } else {
-                Log.i(TAG, "send sid=" + sid + " text_len=" + sentTextLen + " images=0");
-            }
-            callApi("POST", "/api/m/session/" + ApiClient.urlEncode(sid) + "/send", body, cancel, new ApiCallback() {
-                public void onSuccess(JSONObject res) {
-                    if (seq != sendSeq) {
-                        return;
-                    }
-                    sendSeq++;
-                    clearSendWatchdog();
-                    setSendingUi(false);
-                    input.setText("");
-                    attachments.clear();
-                    updateAttachUi();
-                    Log.i(TAG, "send ok sid=" + sid + " text_len=" + sentTextLen + " images=" + sentImages);
-                    setStatus(Ui.COLOR_OK, "Отправлено. Агент отвечает…");
-                    pollSoon(1200);
-                }
-
-                public void onError(ApiException e) {
-                    if (seq != sendSeq) {
-                        return;
-                    }
-                    sendSeq++;
-                    clearSendWatchdog();
-                    setSendingUi(false);
-                    Log.w(TAG, "send failed sid=" + sid + " status=" + e.status + " message=" + e.getMessage());
-                    setStatus(Ui.COLOR_ERR, "Не отправлено: " + e.getMessage());
-                }
-            });
-        } catch (Throwable t) {
-            cancelActiveSend("Ошибка подготовки отправки");
-            Log.e(TAG, "send error", t);
-            setStatus(Ui.COLOR_ERR, "Не отправлено: " + t.getClass().getSimpleName());
-        }
+        });
     }
 
     private void interrupt() {

@@ -17,6 +17,7 @@ from pocket import autostart, ngrok, plugin, render, tunnel, tui, updater
 from pocket.auth import Auth, hash_password, verify_password, generate_password, parse_cookie
 from pocket.oc import OCError, OpenCodeClient
 from pocket.store import Store
+from pocket.uploads import UploadStore
 from pocket.web import PocketServer
 
 
@@ -994,26 +995,35 @@ class WebTests(unittest.TestCase):
         st, data = self.api("GET", "/api/m/app/update")
         self.assertEqual(st, 401)
 
-        release = {
-            "version": "0.3.2",
-            "asset_name": "opencode-pocket-0.3.2.apk",
-            "asset_url": "https://github.com/kotiruss/opencode-pocket/releases/download/v0.5.2/opencode-pocket-0.3.2.apk",
-            "size": 4,
-            "sha256": "00" * 32,
-            "tag": "v0.5.2",
-            "page_url": "https://github.com/kotiruss/opencode-pocket/releases/tag/v0.5.2",
-        }
-        with mock.patch.object(updater, "fetch_latest_release", return_value=release), \
-                mock.patch.object(updater, "download_apk", return_value=b"APK!"):
+        cache_dir = Path(self.tmp.name) / "apk-cache-update"
+
+        def release_for(apk_bytes, version="0.3.2"):
+            return {
+                "version": version,
+                "asset_name": f"opencode-pocket-{version}.apk",
+                "asset_url": f"https://github.com/kotiruss/opencode-pocket/releases/download/v0.5.2/opencode-pocket-{version}.apk",
+                "size": len(apk_bytes),
+                "sha256": hashlib.sha256(apk_bytes).hexdigest(),
+                "tag": "v0.5.2",
+                "page_url": "https://github.com/kotiruss/opencode-pocket/releases/tag/v0.5.2",
+            }
+
+        small_apk = b"APK!"
+        release = release_for(small_apk)
+        with mock.patch.object(updater, "apk_cache_dir", return_value=cache_dir), \
+                mock.patch.object(updater, "prefetch_apk", return_value=False), \
+                mock.patch.object(updater, "fetch_latest_release", return_value=release), \
+                mock.patch.object(updater, "download_apk", return_value=small_apk) as dl:
             st, data = self.api("GET", "/api/m/app/update", token=api_token)
             self.assertEqual(st, 200, data)
             self.assertEqual(data["latest_version"], "0.3.2")
             self.assertEqual(data["latest_tag"], "v0.5.2")
             self.assertEqual(data["asset_name"], "opencode-pocket-0.3.2.apk")
             self.assertEqual(data["size"], 4)
-            self.assertEqual(data["sha256"], "00" * 32)
+            self.assertEqual(data["sha256"], release["sha256"])
             self.assertEqual(data["download"], "/api/m/app/download")
             self.assertIn("server_version", data)
+            self.assertFalse(data["apk_cached"])
 
             conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
             conn.request("GET", "/api/m/app/download", headers={"Authorization": "Bearer " + api_token})
@@ -1022,16 +1032,26 @@ class WebTests(unittest.TestCase):
             status = resp.status
             content_type = resp.getheader("Content-Type")
             disposition = resp.getheader("Content-Disposition")
+            accept_ranges = resp.getheader("Accept-Ranges")
             conn.close()
             self.assertEqual(status, 200)
             self.assertEqual(raw, b"APK!")
             self.assertEqual(content_type, "application/vnd.android.package-archive")
             self.assertIn("opencode-pocket-0.3.2.apk", disposition)
+            self.assertEqual(accept_ranges, "bytes")
+            self.assertEqual(dl.call_count, 1)
+            # A second download is served from the verified disk cache (no GitHub request).
+            st, data = self.api("GET", "/api/m/app/download", token=api_token)
+            self.assertEqual(st, 200)
+            self.assertEqual(dl.call_count, 1)
 
-        # Large binary responses must arrive complete and without a close-race truncation.
+        # Large binary responses arrive complete; Range requests stream from the same cache.
         big_apk = bytes(range(256)) * 300
-        with mock.patch.object(updater, "fetch_latest_release", return_value=release), \
-                mock.patch.object(updater, "download_apk", return_value=big_apk):
+        big_release = release_for(big_apk, "0.3.3")
+        with mock.patch.object(updater, "apk_cache_dir", return_value=cache_dir), \
+                mock.patch.object(updater, "prefetch_apk", return_value=False), \
+                mock.patch.object(updater, "fetch_latest_release", return_value=big_release), \
+                mock.patch.object(updater, "download_apk", return_value=big_apk) as dl:
             conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
             conn.request("GET", "/api/m/app/download", headers={"Authorization": "Bearer " + api_token})
             resp = conn.getresponse()
@@ -1042,6 +1062,31 @@ class WebTests(unittest.TestCase):
             self.assertEqual(int(length_header), len(big_apk))
             self.assertEqual(len(raw), len(big_apk))
             self.assertEqual(raw, big_apk)
+            self.assertEqual(dl.call_count, 1)
+
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+            conn.request("GET", "/api/m/app/download", headers={
+                "Authorization": "Bearer " + api_token, "Range": "bytes=1000-1999",
+            })
+            resp = conn.getresponse()
+            part = resp.read()
+            content_range = resp.getheader("Content-Range")
+            conn.close()
+            self.assertEqual(resp.status, 206)
+            self.assertEqual(part, big_apk[1000:2000])
+            self.assertEqual(content_range, f"bytes 1000-1999/{len(big_apk)}")
+            self.assertEqual(dl.call_count, 1)
+
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+            conn.request("GET", "/api/m/app/download", headers={
+                "Authorization": "Bearer " + api_token, "Range": "bytes=999999-",
+            })
+            resp = conn.getresponse()
+            resp.read()
+            content_range = resp.getheader("Content-Range")
+            conn.close()
+            self.assertEqual(resp.status, 416)
+            self.assertEqual(content_range, f"bytes */{len(big_apk)}")
 
         with mock.patch.object(updater, "fetch_latest_release", side_effect=updater.UpdateError("нет связи с GitHub")):
             st, data = self.api("GET", "/api/m/app/update", token=api_token)
@@ -1050,6 +1095,164 @@ class WebTests(unittest.TestCase):
             st, data = self.api("GET", "/api/m/app/download", token=api_token)
             self.assertEqual(st, 502)
             self.assertEqual(data["error"], "нет связи с GitHub")
+
+    def test_mobile_app_update_prefetch_warms_disk_cache(self):
+        token, _ = self.server.auth.create_pair_token("apk-prefetch")
+        st, data = self.api("POST", "/api/m/pair", body={"code": token, "name": "apk-prefetch"})
+        self.assertEqual(st, 200, data)
+        api_token = data["token"]
+        apk = b"PK\x03\x04" + bytes(range(256)) * 20
+        release = {
+            "version": "0.3.4",
+            "asset_name": "opencode-pocket-0.3.4.apk",
+            "asset_url": "https://github.com/kotiruss/opencode-pocket/releases/download/v0.5.2/opencode-pocket-0.3.4.apk",
+            "size": len(apk),
+            "sha256": hashlib.sha256(apk).hexdigest(),
+            "tag": "v0.5.2",
+            "page_url": "https://github.com/kotiruss/opencode-pocket/releases/tag/v0.5.2",
+        }
+        cache_dir = Path(self.tmp.name) / "apk-cache-prefetch"
+        with mock.patch.object(updater, "apk_cache_dir", return_value=cache_dir), \
+                mock.patch.object(updater, "fetch_latest_release", return_value=release), \
+                mock.patch.object(updater, "download_apk", return_value=apk) as dl:
+            st, data = self.api("GET", "/api/m/app/update", token=api_token)
+            self.assertEqual(st, 200, data)
+            self.assertFalse(data["apk_cached"])
+            cached = None
+            for _ in range(100):
+                cached = updater.cached_apk_path(release)
+                if cached is not None:
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(cached, "update check should prefetch APK in background")
+            self.assertEqual(cached.read_bytes(), apk)
+            self.assertEqual(dl.call_count, 1)
+            st, data = self.api("GET", "/api/m/app/update", token=api_token)
+            self.assertEqual(st, 200, data)
+            self.assertTrue(data["apk_cached"])
+            st, data = self.api("GET", "/api/m/app/download", token=api_token)
+            self.assertEqual(st, 200)
+            self.assertEqual(dl.call_count, 1)
+
+    def _raw_api(self, method, path, *, token, raw=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        hdrs = {"Authorization": "Bearer " + token}
+        hdrs.update(headers or {})
+        conn.request(method, path, body=raw, headers=hdrs)
+        resp = conn.getresponse()
+        body = resp.read()
+        status = resp.status
+        conn.close()
+        return status, body
+
+    def test_mobile_chunked_photo_upload(self):
+        import base64 as _b64
+        token, _ = self.server.auth.create_pair_token("chunk-photos")
+        st, data = self.api("POST", "/api/m/pair", body={"code": token, "name": "chunk-photos"})
+        self.assertEqual(st, 200, data)
+        api_token = data["token"]
+        old_uploads = self.server.uploads
+        upload_dir = Path(self.tmp.name) / "uploads-test"
+        self.server.uploads = UploadStore(upload_dir)
+        self.addCleanup(setattr, self.server, "uploads", old_uploads)
+        self.oc.calls.clear()
+
+        png = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 600
+        sha = hashlib.sha256(png).hexdigest()
+        st, data = self.api("POST", "/api/m/session/ses_active/upload/init", token=api_token, body={
+            "name": "  C:\\Users\\me\\Большое фото.PNG ", "mime": "image/png",
+            "size": len(png), "sha256": sha,
+        })
+        self.assertEqual(st, 200, data)
+        uid = data["upload_id"]
+        self.assertEqual(data["size"], len(png))
+        self.assertEqual(data["chunk_size"], 64 * 1024)
+        self.assertRegex(uid, r"^[A-Za-z0-9_-]{16,64}$")
+
+        chunk_size = data["chunk_size"]
+        offset = 0
+        while offset < len(png):
+            chunk = png[offset:offset + chunk_size]
+            st, raw = self._raw_api(
+                "POST", f"/api/m/session/ses_active/upload/{uid}?offset={offset}",
+                token=api_token, raw=chunk, headers={"Content-Type": "application/octet-stream"},
+            )
+            self.assertEqual(st, 200, raw)
+            res = json.loads(raw)
+            self.assertEqual(res["received"], min(len(png), offset + len(chunk)))
+            self.assertEqual(res["complete"], offset + len(chunk) >= len(png))
+            offset += len(chunk)
+        # Duplicate chunk at an already received offset is idempotent (response-loss retry).
+        st, raw = self._raw_api(
+            "POST", f"/api/m/session/ses_active/upload/{uid}?offset=0",
+            token=api_token, raw=png[:32], headers={"Content-Type": "application/octet-stream"},
+        )
+        self.assertEqual(st, 200, raw)
+        self.assertEqual(json.loads(raw)["received"], len(png))
+
+        st, data = self.api("POST", "/api/m/session/ses_active/send", token=api_token,
+                            body={"text": "  большое фото  ", "uploads": [uid]})
+        self.assertEqual(st, 200, data)
+        self.assertEqual(data, {"ok": True, "images": 1})
+        sent = [c for c in self.oc.calls if c[0] == "send_prompt" and len(c) == 4]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][1], "ses_active")
+        self.assertEqual(sent[0][2], "большое фото")
+        self.assertEqual(sent[0][3], [{
+            "uri": "data:image/png;base64," + _b64.b64encode(png).decode("ascii"),
+            "name": "Большое фото.PNG",
+        }])
+        self.assertFalse((upload_dir / f"{uid}.bin").exists(), "uploaded temp file must be removed after send")
+        self.assertFalse((upload_dir / f"{uid}.json").exists())
+
+        # Out-of-order chunk is rejected with 409; incomplete upload cannot be sent.
+        small = b"\x89PNG\r\n\x1a\n" + b"x" * 70000
+        st, data = self.api("POST", "/api/m/session/ses_active/upload/init", token=api_token, body={
+            "name": "small.png", "mime": "image/png", "size": len(small),
+        })
+        self.assertEqual(st, 200, data)
+        uid2 = data["upload_id"]
+        st, raw = self._raw_api(
+            "POST", f"/api/m/session/ses_active/upload/{uid2}?offset=65536",
+            token=api_token, raw=small[65536:], headers={"Content-Type": "application/octet-stream"},
+        )
+        self.assertEqual(st, 409, raw)
+        self.assertEqual(json.loads(raw)["received"], 0)
+        before = len(self.oc.calls)
+        st, data = self.api("POST", "/api/m/session/ses_active/send", token=api_token,
+                            body={"text": "x", "uploads": [uid2]})
+        self.assertEqual(st, 409, data)
+        self.assertEqual(len(self.oc.calls), before)
+
+        # Bad upload metadata/format/SHA, wrong session and too many images are rejected.
+        st, data = self.api("POST", "/api/m/session/ses_active/upload/init", token=api_token, body={
+            "name": "x.svg", "mime": "image/svg+xml", "size": 10,
+        })
+        self.assertEqual(st, 400)
+        st, data = self.api("POST", "/api/m/session/ses_active/upload/init", token=api_token, body={
+            "name": "x.png", "mime": "image/png", "size": 11 * 1024 * 1024,
+        })
+        self.assertEqual(st, 400)
+        st, raw = self._raw_api(
+            "POST", f"/api/m/session/ses_active/upload/{uid2}?offset=0",
+            token=api_token, raw=small[:32], headers={"Content-Type": "application/octet-stream"},
+        )  # wrong content bytes, completes with 64KB? only 32 bytes -> still incomplete
+        self.assertEqual(st, 200, raw)
+        st, data = self.api("POST", "/api/m/session/ses_idle/upload/init", token=api_token, body={
+            "name": "x.png", "mime": "image/png", "size": 10,
+        })
+        self.assertEqual(st, 200, data)  # valid session, separate upload
+        uid_other = data["upload_id"]
+        st, raw = self._raw_api(
+            "POST", f"/api/m/session/ses_idle/upload/{uid2}?offset=0",
+            token=api_token, raw=b"abc", headers={"Content-Type": "application/octet-stream"},
+        )
+        self.assertEqual(st, 404, raw)
+        five = [uid2, uid_other, "a" * 24, "b" * 24, "c" * 24]
+        st, data = self.api("POST", "/api/m/session/ses_active/send", token=api_token,
+                            body={"text": "x", "uploads": five})
+        self.assertEqual(st, 400, data)
+        self.assertEqual(len(self.oc.calls), before)
 
     def test_mobile_session_management(self):
         token, _ = self.server.auth.create_pair_token("apk-manage")

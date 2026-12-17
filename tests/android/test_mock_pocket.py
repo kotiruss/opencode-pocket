@@ -191,7 +191,7 @@ def test_update_check_reports_installed_version_by_default(server):
     base = f"http://127.0.0.1:{server.port}"
     status, body = call(base, "GET", "/api/m/app/update")
     assert status == 200
-    assert body["latest_version"] == "0.3.8"
+    assert body["latest_version"] == "0.3.9"
     assert body["download"] == "/api/m/app/download"
     status, _ = call(base, "GET", "/api/m/app/download")
     assert status == 404
@@ -199,3 +199,51 @@ def test_update_check_reports_installed_version_by_default(server):
     server.latest_version = "9.9.9"
     status, body = call(base, "GET", "/api/m/app/update")
     assert status == 200 and body["latest_version"] == "9.9.9"
+
+
+def test_chunked_upload_and_range_download(server):
+    base = f"http://127.0.0.1:{server.port}"
+    png = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 300
+    sha = hashlib.sha256(png).hexdigest()
+    status, body = call(base, "POST", "/api/m/session/ses_active/upload/init", {
+        "name": "chunked.png", "mime": "image/png", "size": len(png), "sha256": sha,
+    })
+    assert status == 200, body
+    uid = body["upload_id"]
+    assert body["chunk_size"] == 65536
+
+    def post_chunk(offset, chunk):
+        req = urllib.request.Request(
+            f"{base}/api/m/session/ses_active/upload/{uid}?offset={offset}",
+            data=chunk, method="POST",
+            headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/octet-stream"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    offset = 0
+    while offset < len(png):
+        chunk = png[offset:offset + 65536]
+        st, res = post_chunk(offset, chunk)
+        assert st == 200 and res["received"] == offset + len(chunk)
+        offset += len(chunk)
+    status, body = call(base, "POST", "/api/m/session/ses_active/send", {"text": "chunked", "uploads": [uid]})
+    assert status == 200 and body == {"ok": True, "images": 1}
+    sent = server.last_send
+    assert base64.b64decode(sent["images"][0]["base64"]) == png
+    assert sent["images"][0]["name"] == "chunked.png"
+
+    apk = b"PK\x03\x04" + bytes(range(256)) * 300
+    server.latest_version = "9.9.9"
+    server.apk_path = None
+    server._apk_bytes = lambda: apk
+    req = urllib.request.Request(
+        f"{base}/api/m/app/download", headers={
+            "Authorization": f"Bearer {TOKEN}", "Range": "bytes=100-199",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        assert resp.status == 206
+        assert resp.read() == apk[100:200]
+        assert resp.headers["Content-Range"] == f"bytes 100-199/{len(apk)}"
+    server._apk_bytes = lambda: None

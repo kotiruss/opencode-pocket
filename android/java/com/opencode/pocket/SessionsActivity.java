@@ -79,6 +79,7 @@ public class SessionsActivity extends Activity {
     private boolean downloadingUpdate = false;
     private String promptedVersion = "";
     private AlertDialog downloadDialog;
+    private ApiClient.CancelToken activeDownloadCancel;
     private int updateRetryStage = RETRY_NONE;
     private int updateRetryRemaining = 0;
     private int updateRetryAttempt = 0;
@@ -545,6 +546,11 @@ public class SessionsActivity extends Activity {
             pulseAnimator = null;
         }
         ui.removeCallbacksAndMessages(null);
+        ApiClient.CancelToken token = activeDownloadCancel;
+        activeDownloadCancel = null;
+        if (token != null) {
+            token.cancel("Скачивание отменено.");
+        }
         if (downloadDialog != null) {
             try {
                 downloadDialog.dismiss();
@@ -1109,10 +1115,17 @@ public class SessionsActivity extends Activity {
         LinearLayout.LayoutParams barLp = Ui.matchWrap();
         Ui.setMargins(barLp, 0, Ui.dp(this, 8), 0, 0);
         box.addView(bar, barLp);
+        final ApiClient.CancelToken cancel = new ApiClient.CancelToken();
+        activeDownloadCancel = cancel;
         final AlertDialog dialog = Ui.dialogBuilder(this)
                 .setTitle("Обновление приложения")
                 .setView(box)
                 .setCancelable(false)
+                .setNegativeButton("Отмена", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int which) {
+                        cancelDownload(cancel, message);
+                    }
+                })
                 .create();
         downloadDialog = dialog;
         dialog.show();
@@ -1126,7 +1139,7 @@ public class SessionsActivity extends Activity {
                         public void onProgress(final long read, final long total) {
                             runOnUiThread(new Runnable() {
                                 public void run() {
-                                    if (isFinishing() || isDestroyed() || !dialog.isShowing()) {
+                                    if (cancel.isCancelled() || isFinishing() || isDestroyed() || !dialog.isShowing()) {
                                         return;
                                     }
                                     if (total > 0) {
@@ -1140,9 +1153,16 @@ public class SessionsActivity extends Activity {
                                 }
                             });
                         }
-                    });
+                    }, cancel);
                     runOnUiThread(new Runnable() {
                         public void run() {
+                            if (activeDownloadCancel == cancel) {
+                                activeDownloadCancel = null;
+                            }
+                            if (cancel.isCancelled()) {
+                                handleDownloadCancelled(dialog, info);
+                                return;
+                            }
                             downloadingUpdate = false;
                             dismissDownloadDialog(dialog);
                             if (isFinishing() || isDestroyed()) {
@@ -1159,6 +1179,13 @@ public class SessionsActivity extends Activity {
                 } catch (final ApiException e) {
                     runOnUiThread(new Runnable() {
                         public void run() {
+                            if (activeDownloadCancel == cancel) {
+                                activeDownloadCancel = null;
+                            }
+                            if (cancel.isCancelled()) {
+                                handleDownloadCancelled(dialog, info);
+                                return;
+                            }
                             downloadingUpdate = false;
                             dismissDownloadDialog(dialog);
                             if (isFinishing() || isDestroyed()) {
@@ -1176,6 +1203,13 @@ public class SessionsActivity extends Activity {
                 } catch (final Throwable e) {
                     runOnUiThread(new Runnable() {
                         public void run() {
+                            if (activeDownloadCancel == cancel) {
+                                activeDownloadCancel = null;
+                            }
+                            if (cancel.isCancelled()) {
+                                handleDownloadCancelled(dialog, info);
+                                return;
+                            }
                             downloadingUpdate = false;
                             dismissDownloadDialog(dialog);
                             if (isFinishing() || isDestroyed()) {
@@ -1190,6 +1224,33 @@ public class SessionsActivity extends Activity {
                 }
             }
         });
+    }
+
+    private void cancelDownload(ApiClient.CancelToken cancel, TextView message) {
+        if (cancel == null || cancel.isCancelled()) {
+            return;
+        }
+        Log.i(TAG, "update download cancel requested");
+        cancel.cancel("Скачивание отменено.");
+        if (message != null) {
+            try {
+                message.setText("Отмена скачивания…");
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void handleDownloadCancelled(AlertDialog dialog, UpdateManager.Info info) {
+        downloadingUpdate = false;
+        dismissDownloadDialog(dialog);
+        Log.i(TAG, "update download cancelled by user version=" + (info == null ? "" : info.version));
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        updateButton.setEnabled(true);
+        updateButton.setText("Обновить APK");
+        statusView.setTextColor(Ui.COLOR_MUTED);
+        statusView.setText("Скачивание обновления отменено");
     }
 
     private void dismissDownloadDialog(AlertDialog dialog) {

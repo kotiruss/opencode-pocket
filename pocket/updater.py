@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
-from . import __version__
+from . import __version__, config
 
 GITHUB_REPO = "kotiruss/opencode-pocket"
 LATEST_RELEASE_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -23,6 +26,9 @@ ALLOWED_ASSET_HOSTS = ("github.com", "objects.githubusercontent.com", "release-a
 
 _cache: dict = {"at": 0.0, "release": None}
 _clock = time.time
+_apk_lock = threading.Lock()
+_prefetch_lock = threading.Lock()
+_prefetching: set[str] = set()
 
 
 class UpdateError(Exception):
@@ -145,3 +151,130 @@ def download_apk(release: dict) -> bytes:
     if expected and hashlib.sha256(data).hexdigest() != expected:
         raise UpdateError("Контрольная сумма APK не совпала.")
     return data
+
+
+# --------------------------------------------------------------- APK disk cache
+# The phone downloads the APK from Pocket (not from GitHub directly). Keeping the
+# verified file on disk means GitHub is contacted at most once per release, and a
+# retry/resume after a flaky tunnel never waits for GitHub again.
+def apk_cache_dir() -> Path:
+    return config.state_dir() / "cache" / "apk"
+
+
+def _release_key(release: dict) -> str:
+    sha = str(release.get("sha256") or "").strip().lower()
+    if re.fullmatch(r"[0-9a-f]{64}", sha):
+        return sha
+    raw = f"{release.get('version')}|{release.get('asset_name')}|{release.get('size')}|{release.get('asset_url')}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def apk_cache_path(release: dict) -> Path:
+    key = _release_key(release)
+    version = re.sub(r"[^0-9A-Za-z._-]", "_", str(release.get("version") or "apk"))[:32] or "apk"
+    return apk_cache_dir() / f"opencode-pocket-{version}-{key[:16]}.apk"
+
+
+def _cached_file_valid(path: Path, release: dict) -> bool:
+    try:
+        if not path.is_file():
+            return False
+        size = int(release.get("size") or 0)
+        if size > 0 and path.stat().st_size != size:
+            return False
+        expected = str(release.get("sha256") or "").strip().lower()
+        if expected:
+            digest = hashlib.sha256()
+            with path.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != expected:
+                return False
+        return path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def cached_apk_path(release: dict) -> Path | None:
+    """Returns the verified cached APK path, or None when it is not downloaded yet."""
+    path = apk_cache_path(release)
+    return path if _cached_file_valid(path, release) else None
+
+
+def _store_cache_file(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.part")
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def get_apk_file(release: dict) -> Path:
+    """Returns a verified local APK file, downloading it from GitHub only once."""
+    path = apk_cache_path(release)
+    with _apk_lock:
+        if _cached_file_valid(path, release):
+            return path
+        data = download_apk(release)
+        size = int(release.get("size") or 0)
+        if size > 0 and len(data) != size:
+            raise UpdateError("Размер APK не совпадает с указанным в релизе.")
+        expected = str(release.get("sha256") or "").strip().lower()
+        if expected and hashlib.sha256(data).hexdigest() != expected:
+            raise UpdateError("Контрольная сумма APK не совпала.")
+        _store_cache_file(path, data)
+        _prune_apk_cache(keep=path)
+        return path
+
+
+def _prune_apk_cache(keep: Path) -> None:
+    """Keeps the cache small: the current release plus at most two previous files."""
+    try:
+        files = [p for p in keep.parent.glob("opencode-pocket-*.apk") if p.is_file()]
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        kept = 0
+        for item in files:
+            if item == keep or kept < 2:
+                if item != keep:
+                    kept += 1
+                continue
+            try:
+                item.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def prefetch_apk(release: dict) -> bool:
+    """Starts a background APK download after an update check (best effort)."""
+    if cached_apk_path(release) is not None:
+        return False
+    key = _release_key(release)
+    with _prefetch_lock:
+        if key in _prefetching:
+            return False
+        _prefetching.add(key)
+
+    def worker() -> None:
+        try:
+            get_apk_file(release)
+        except Exception:
+            pass
+        finally:
+            with _prefetch_lock:
+                _prefetching.discard(key)
+
+    threading.Thread(target=worker, name="pocket-apk-prefetch", daemon=True).start()
+    return True

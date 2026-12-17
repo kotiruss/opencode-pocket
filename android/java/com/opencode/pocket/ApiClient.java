@@ -6,6 +6,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.net.SocketTimeoutException;
@@ -30,6 +31,13 @@ final class ApiClient {
     /** GET-запросы повторяем при обрыве/таймауте: мобильная сеть и туннель бывают нестабильны. */
     private static final int GET_ATTEMPTS = 3;
     private static final long RETRY_DELAY_MS = 900;
+    /** APK качаем короткими Range-кусками: обрыв одного куска не теряет прогресс. */
+    private static final int DOWNLOAD_CHUNK_BYTES = 32 * 1024;
+    private static final int DOWNLOAD_CHUNK_ATTEMPTS = 4;
+    private static final int DOWNLOAD_CONNECT_TIMEOUT_MS = 15000;
+    private static final int DOWNLOAD_READ_TIMEOUT_MS = 20000;
+    /** Один чанк фото — 64 КБ; такие запросы проходят даже через нестабильную мобильную сеть. */
+    private static final int UPLOAD_CHUNK_ATTEMPTS = 4;
 
     interface DownloadProgress {
         void onProgress(long read, long total);
@@ -287,24 +295,299 @@ final class ApiClient {
         }
     }
 
-    /** Downloads a binary response (the update APK) to a local file. */
-    static void download(String baseUrl, String token, String path, File dest, DownloadProgress progress) throws ApiException {
-        ApiException last = null;
-        for (int attempt = 0; attempt < 2; attempt++) {
-            Log.i(TAG, "GET " + path + " download attempt " + (attempt + 1));
+    /**
+     * Downloads the update APK as small Range chunks, retrying only the failed
+     * chunk. Old servers that ignore Range are handled transparently by one
+     * full-body download. Cancel disconnects the active chunk immediately.
+     */
+    static void download(String baseUrl, String token, String path, File dest, long expectedSize,
+                         DownloadProgress progress, CancelToken cancel) throws ApiException {
+        try {
+            if (dest.exists()) {
+                dest.delete();
+            }
+        } catch (Throwable ignored) {
+        }
+        long total = expectedSize > 0 ? expectedSize : -1L;
+        long offset = 0L;
+        boolean useRange = true;
+        int chunkNo = 0;
+        while (true) {
+            if (cancel != null && cancel.isCancelled()) {
+                throw new ApiException(0, cancel.reason());
+            }
+            if (total > 0 && offset >= total) {
+                break;
+            }
+            ApiException lastError = null;
+            boolean advanced = false;
+            for (int attempt = 1; attempt <= DOWNLOAD_CHUNK_ATTEMPTS && !advanced; attempt++) {
+                if (cancel != null && cancel.isCancelled()) {
+                    throw new ApiException(0, cancel.reason());
+                }
+                chunkNo++;
+                long end = useRange ? (offset + DOWNLOAD_CHUNK_BYTES - 1L) : -1L;
+                if (useRange && total > 0) {
+                    end = Math.min(end, total - 1L);
+                }
+                HttpURLConnection conn = null;
+                FileOutputStream out = null;
+                boolean append = offset > 0;
+                try {
+                    conn = openConnection("GET", baseUrl, token, path, "application/vnd.android.package-archive");
+                    conn.setConnectTimeout(DOWNLOAD_CONNECT_TIMEOUT_MS);
+                    conn.setReadTimeout(DOWNLOAD_READ_TIMEOUT_MS);
+                    if (useRange) {
+                        conn.setRequestProperty("Range", "bytes=" + offset + "-" + end);
+                    }
+                    if (cancel != null) {
+                        cancel.attach(conn);
+                    }
+                    int status = conn.getResponseCode();
+                    if (status == 416 && total > 0 && offset >= total) {
+                        advanced = true;
+                        break;
+                    }
+                    if (status == 200 && offset > 0) {
+                        // Server ignored Range: restart from byte 0 with the full body.
+                        Log.i(TAG, "GET " + path + " Range ignored at offset " + offset + ", restarting full download");
+                        offset = 0L;
+                        append = false;
+                        useRange = false;
+                    }
+                    if (status < 200 || status >= 300) {
+                        String text = readAll(conn.getErrorStream());
+                        String message = "HTTP " + status;
+                        try {
+                            JSONObject json = new JSONObject(text);
+                            if (json.optString("error", "").length() > 0) {
+                                message = json.optString("error");
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        throw new ApiException(status, message);
+                    }
+                    long contentLength = conn.getContentLengthLong();
+                    long responseTotal = total;
+                    long expectedBody = contentLength;
+                    if (status == 206) {
+                        String contentRange = conn.getHeaderField("Content-Range");
+                        long[] parsed = parseContentRange(contentRange);
+                        if (parsed == null || parsed[0] != offset) {
+                            throw new IOException("Некорректный ответ сервера (Content-Range)");
+                        }
+                        long rangeTotal = parsed[1];
+                        if (rangeTotal > 0) {
+                            total = rangeTotal;
+                            responseTotal = rangeTotal;
+                        }
+                        expectedBody = parsed[2];
+                    } else if (status == 200) {
+                        if (contentLength > 0) {
+                            total = contentLength;
+                            responseTotal = contentLength;
+                            expectedBody = contentLength;
+                        } else if (total > 0) {
+                            expectedBody = total;
+                        }
+                        offset = 0L;
+                        append = false;
+                    }
+                    Log.i(TAG, "GET " + path + " chunk " + chunkNo + " offset=" + offset
+                            + " status=" + status + " body=" + expectedBody + " total=" + responseTotal
+                            + " attempt=" + attempt);
+                    InputStream in = conn.getInputStream();
+                    if (append) {
+                        // Discard a partial body left by a previously failed attempt of this chunk.
+                        RandomAccessFile raf = new RandomAccessFile(dest, "rw");
+                        try {
+                            raf.setLength(offset);
+                        } finally {
+                            raf.close();
+                        }
+                    }
+                    out = new FileOutputStream(dest, append);
+                    byte[] buf = new byte[8192];
+                    long written = 0;
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        if (cancel != null && cancel.isCancelled()) {
+                            throw new ApiException(0, cancel.reason());
+                        }
+                        out.write(buf, 0, n);
+                        written += n;
+                        if (progress != null) {
+                            try {
+                                progress.onProgress(offset + written, responseTotal);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                    out.flush();
+                    try {
+                        in.close();
+                    } catch (Throwable ignored) {
+                    }
+                    if (expectedBody > 0 && written != expectedBody) {
+                        throw new IOException("Соединение оборвалось: получено " + written + " из " + expectedBody + " байт");
+                    }
+                    if (status == 206) {
+                        offset += written;
+                    } else {
+                        offset = written;
+                        if (total <= 0) {
+                            total = written;
+                        }
+                    }
+                    if (progress != null) {
+                        try {
+                            progress.onProgress(offset, total);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    Log.i(TAG, "GET " + path + " chunk " + chunkNo + " ok received=" + written
+                            + " offset=" + offset + "/" + total);
+                    advanced = true;
+                } catch (ApiException e) {
+                    if (cancel != null && cancel.isCancelled()) {
+                        throw new ApiException(0, cancel.reason());
+                    }
+                    lastError = e;
+                    if (!isRetryable("GET", e) && e.status != 408 && e.status != 429) {
+                        throw e;
+                    }
+                } catch (Throwable e) {
+                    if (cancel != null && cancel.isCancelled()) {
+                        throw new ApiException(0, cancel.reason());
+                    }
+                    String msg = downloadErrorMessage(baseUrl, e);
+                    lastError = new ApiException(0, msg);
+                } finally {
+                    if (out != null) {
+                        try {
+                            out.close();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (cancel != null) {
+                        cancel.detach(conn);
+                    }
+                    if (conn != null) {
+                        try {
+                            conn.disconnect();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                if (!advanced && attempt < DOWNLOAD_CHUNK_ATTEMPTS) {
+                    Log.w(TAG, "GET " + path + " chunk at offset " + offset + " failed (attempt "
+                            + attempt + "/" + DOWNLOAD_CHUNK_ATTEMPTS + "): "
+                            + (lastError == null ? "unknown" : lastError.getMessage()) + "; retrying");
+                    try {
+                        Thread.sleep(RETRY_DELAY_MS * attempt);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw lastError != null ? lastError
+                                : new ApiException(0, "Загрузка прервана");
+                    }
+                }
+            }
+            if (!advanced) {
+                throw lastError != null ? lastError
+                        : new ApiException(0, "Не удалось скачать обновление.");
+            }
+        }
+        long size = dest.length();
+        Log.i(TAG, "GET " + path + " downloaded " + size + " bytes in " + chunkNo + " request(s)");
+        if (progress != null) {
             try {
-                downloadOnce(baseUrl, token, path, dest, progress);
-                return;
+                progress.onProgress(size, size);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** Parses "bytes start-end/total" -> [start, total, bodyLength], or null. */
+    private static long[] parseContentRange(String header) {
+        if (header == null) {
+            return null;
+        }
+        String value = header.trim();
+        if (!value.toLowerCase().startsWith("bytes ")) {
+            return null;
+        }
+        try {
+            String rest = value.substring(6).trim();
+            int slash = rest.indexOf('/');
+            if (slash <= 0) {
+                return null;
+            }
+            String span = rest.substring(0, slash).trim();
+            String totalText = rest.substring(slash + 1).trim();
+            int dash = span.indexOf('-');
+            if (dash <= 0) {
+                return null;
+            }
+            long start = Long.parseLong(span.substring(0, dash).trim());
+            long end = Long.parseLong(span.substring(dash + 1).trim());
+            long total = "*".equals(totalText) ? -1L : Long.parseLong(totalText);
+            if (end < start) {
+                return null;
+            }
+            return new long[]{start, total, end - start + 1};
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    private static String downloadErrorMessage(String baseUrl, Throwable e) {
+        if (e instanceof UnknownHostException) {
+            return "Сервер не найден (нет DNS или интернета): " + friendlyHost(baseUrl);
+        }
+        if (e instanceof SocketTimeoutException) {
+            return "Сервер не ответил вовремя. Проверьте, что ПК включён и туннель запущен.";
+        }
+        if (e instanceof SSLException) {
+            return "Ошибка защищённого соединения (TLS): " + e.getClass().getSimpleName()
+                    + ". Возможно, Android слишком старый для этого шифрования.";
+        }
+        if (e instanceof IOException) {
+            return "Нет связи с сервером: " + e.getClass().getSimpleName()
+                    + (e.getMessage() == null ? "" : " (" + e.getMessage() + ")");
+        }
+        return "Ошибка загрузки: " + e.getClass().getSimpleName()
+                + (e.getMessage() == null ? "" : " (" + e.getMessage() + ")");
+    }
+
+    /**
+     * Uploads one raw photo chunk (idempotent by offset), retrying transient
+     * network errors. Cancellation disconnects the active request immediately.
+     */
+    static JSONObject uploadChunk(String baseUrl, String token, String path, byte[] data, int offset, int length,
+                                  CancelToken cancel) throws ApiException {
+        ApiException last = null;
+        for (int attempt = 1; attempt <= UPLOAD_CHUNK_ATTEMPTS; attempt++) {
+            if (cancel != null && cancel.isCancelled()) {
+                throw new ApiException(0, cancel.reason());
+            }
+            try {
+                return uploadChunkOnce(baseUrl, token, path, data, offset, length, cancel);
             } catch (ApiException e) {
+                if (cancel != null && cancel.isCancelled()) {
+                    throw new ApiException(0, cancel.reason());
+                }
                 last = e;
-                boolean retry = attempt < 1 && isRetryable("GET", e);
-                Log.w(TAG, "GET " + path + " download attempt " + (attempt + 1) + " failed: HTTP "
-                        + e.status + " " + e.getMessage() + (retry ? " (retrying)" : ""));
+                boolean retry = attempt < UPLOAD_CHUNK_ATTEMPTS
+                        && (e.status == 0 || e.status == 408 || e.status == 429
+                        || e.status == 500 || e.status == 502 || e.status == 503 || e.status == 504);
+                Log.w(TAG, "POST " + path + " chunk offset=" + offset + " attempt=" + attempt
+                        + " failed: HTTP " + e.status + " " + e.getMessage()
+                        + (retry ? " (retrying)" : ""));
                 if (!retry) {
                     throw e;
                 }
                 try {
-                    Thread.sleep(RETRY_DELAY_MS);
+                    Thread.sleep(RETRY_DELAY_MS * attempt);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     throw e;
@@ -314,80 +597,86 @@ final class ApiClient {
         throw last;
     }
 
-    private static void downloadOnce(String baseUrl, String token, String path, File dest, DownloadProgress progress) throws ApiException {
+    private static JSONObject uploadChunkOnce(String baseUrl, String token, String path, byte[] data, int offset,
+                                              int length, CancelToken cancel) throws ApiException {
         HttpURLConnection conn = null;
-        FileOutputStream out = null;
-        long read = 0;
-        long total = 0;
         try {
-            conn = openConnection("GET", baseUrl, token, path, "application/vnd.android.package-archive");
-            int status = conn.getResponseCode();
-            if (status < 200 || status >= 300) {
-                String text = readAll(conn.getErrorStream());
-                String message = "HTTP " + status;
-                try {
-                    JSONObject json = new JSONObject(text);
-                    if (json.optString("error", "").length() > 0) {
-                        message = json.optString("error");
-                    }
-                } catch (Throwable ignored) {
-                }
-                throw new ApiException(status, message);
+            if (cancel != null && cancel.isCancelled()) {
+                throw new ApiException(0, cancel.reason());
             }
-            total = conn.getContentLengthLong();
-            Log.i(TAG, "GET " + path + " download -> " + status + " (" + total + " bytes)");
-            InputStream in = conn.getInputStream();
-            out = new FileOutputStream(dest);
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = in.read(buf)) != -1) {
-                out.write(buf, 0, n);
-                read += n;
-                if (progress != null) {
-                    try {
-                        progress.onProgress(read, total);
-                    } catch (Throwable ignored) {
-                    }
-                }
-            }
-            out.flush();
+            conn = openConnection("POST", baseUrl, token, path, "application/json");
+            conn.setConnectTimeout(DOWNLOAD_CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(25000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/octet-stream");
             try {
-                in.close();
+                conn.setFixedLengthStreamingMode(length);
             } catch (Throwable ignored) {
             }
-            Log.i(TAG, "GET " + path + " downloaded " + read + " bytes");
-            if (progress != null) {
+            if (cancel != null) {
+                cancel.attach(conn);
+            }
+            OutputStream os = conn.getOutputStream();
+            try {
+                int off = 0;
+                while (off < length) {
+                    if (cancel != null && cancel.isCancelled()) {
+                        throw new ApiException(0, cancel.reason());
+                    }
+                    int chunk = Math.min(16 * 1024, length - off);
+                    os.write(data, offset + off, chunk);
+                    off += chunk;
+                }
+                os.flush();
+            } finally {
                 try {
-                    progress.onProgress(read, total > 0 ? total : read);
+                    os.close();
                 } catch (Throwable ignored) {
                 }
             }
+            int status = conn.getResponseCode();
+            InputStream stream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            String text = readAll(stream);
+            JSONObject json = null;
+            if (text != null && text.trim().length() > 0) {
+                try {
+                    json = new JSONObject(text);
+                } catch (Throwable parseError) {
+                    json = null;
+                }
+            }
+            if (status >= 200 && status < 300) {
+                return json == null ? new JSONObject() : json;
+            }
+            String message = "HTTP " + status;
+            if (json != null && json.optString("error", "").length() > 0) {
+                message = json.optString("error");
+            }
+            throw new ApiException(status, message);
         } catch (ApiException e) {
+            if (cancel != null && cancel.isCancelled()) {
+                throw new ApiException(0, cancel.reason());
+            }
             throw e;
-        } catch (UnknownHostException e) {
-            Log.w(TAG, "GET " + path + " download failed after " + read + "/" + total + " bytes: " + e);
-            throw new ApiException(0, "Сервер не найден (нет DNS или интернета): " + friendlyHost(baseUrl));
-        } catch (SocketTimeoutException e) {
-            Log.w(TAG, "GET " + path + " download failed after " + read + "/" + total + " bytes: " + e);
-            throw new ApiException(0, "Сервер не ответил вовремя. Проверьте, что ПК включён и туннель запущен.");
-        } catch (SSLException e) {
-            Log.w(TAG, "GET " + path + " download failed after " + read + "/" + total + " bytes: " + e);
-            throw new ApiException(0, "Ошибка защищённого соединения (TLS): " + e.getClass().getSimpleName()
-                    + ". Возможно, Android слишком старый для этого шифрования.");
-        } catch (IOException e) {
-            Log.w(TAG, "GET " + path + " download failed after " + read + "/" + total + " bytes: " + e);
-            throw new ApiException(0, "Нет связи с сервером: " + e.getClass().getSimpleName()
-                    + (e.getMessage() == null ? "" : " (" + e.getMessage() + ")"));
         } catch (Throwable e) {
-            Log.w(TAG, "GET " + path + " download failed after " + read + "/" + total + " bytes: " + e);
-            throw new ApiException(0, "Ошибка загрузки: " + e.getClass().getSimpleName()
+            if (cancel != null && cancel.isCancelled()) {
+                throw new ApiException(0, cancel.reason());
+            }
+            if (e instanceof UnknownHostException) {
+                throw new ApiException(0, "Сервер не найден (нет DNS или интернета): " + friendlyHost(baseUrl));
+            }
+            if (e instanceof SocketTimeoutException) {
+                throw new ApiException(0, "Сервер не ответил вовремя. Проверьте, что ПК включён и туннель запущен.");
+            }
+            if (e instanceof SSLException) {
+                throw new ApiException(0, "Ошибка защищённого соединения (TLS): " + e.getClass().getSimpleName()
+                        + ". Возможно, Android слишком старый для этого шифрования.");
+            }
+            throw new ApiException(0, "Ошибка загрузки фото: " + e.getClass().getSimpleName()
                     + (e.getMessage() == null ? "" : " (" + e.getMessage() + ")"));
         } finally {
-            if (out != null) {
-                try {
-                    out.close();
-                } catch (Throwable ignored) {
-                }
+            if (cancel != null) {
+                cancel.detach(conn);
             }
             if (conn != null) {
                 try {
