@@ -566,3 +566,103 @@ def test_send_large_photo_is_compressed(app):
     app.wait_gone_contains("Фото: 1", timeout=15)
     app.wait_text_contains("[вложений: 1]", timeout=15)
     app.shot("11_large_photo_sent")
+
+
+def _row_center_y(app, title):
+    b = app.bounds(title)
+    return (b["top"] + b["bottom"]) // 2
+
+
+def _sample_rows(app, ys, count=12, pause=0.08):
+    """Reads row background pixels from lossless screenshots (no files saved).
+
+    The row background is sampled to the right of the text, near the row edge,
+    so neither the title nor the meta line covers that pixel.
+    """
+    pixels = {name: [] for name in ys}
+    for _ in range(count):
+        # adbutils uses the binary-safe `adb shell screencap -p` transport;
+        # uiautomator2's /screenshot/0 endpoint is unreliable on this emulator.
+        img = app.adb.screenshot(error_ok=False)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        x = img.width - 20
+        for name, y in ys.items():
+            pixels[name].append(img.getpixel((x, y))[:3])
+        time.sleep(pause)
+    return pixels
+
+
+def _rgb_range(colors):
+    return [max(c[i] for c in colors) - min(c[i] for c in colors) for i in range(3)]
+
+
+def test_active_session_highlight_static_without_animations(app):
+    """With system animations off the active row keeps a calm static highlight."""
+    app.login()
+    app.wait_text("Активная сессия")
+    app.wait_text("Старая сессия")
+    app.wait_until(
+        lambda: "active highlight static: animations disabled (active=1)"
+        in app.shell(["logcat", "-d", "-s", "PocketSessions:V"]),
+        timeout=10, what="static active highlight log")
+    ys = {"active": _row_center_y(app, "Активная сессия"),
+          "idle": _row_center_y(app, "Старая сессия")}
+    samples = _sample_rows(app, ys, count=4, pause=0.5)
+    active = samples["active"]
+    idle = samples["idle"]
+    log.info("active row pixels (static): %s", active)
+    log.info("idle row pixels (static): %s", idle)
+    # Active row is tinted blue (blue clearly above red) and steady; idle row is plain background.
+    assert max(_rgb_range(active)) <= 2, active
+    assert max(_rgb_range(idle)) <= 2, idle
+    assert all(c[2] - c[0] >= 15 for c in active), active
+    assert all(c[2] - c[0] <= 3 for c in idle), idle
+    lines = app.shell(["logcat", "-d", "-s", "PocketSessions:V"])
+    assert "active highlight pulse started" not in lines
+
+
+def test_active_session_highlight_pulses(app):
+    """With animations on the active row gently breathes; idle rows stay static."""
+    app.shell(["settings", "put", "global", "animator_duration_scale", "1.0"])
+    try:
+        # Fresh process so ValueAnimator picks up the changed system setting.
+        app.force_stop()
+        app.launch()
+        app.wait_text("Войти", timeout=30)
+        app.login()
+        app.wait_text("Активная сессия")
+        app.wait_text("Старая сессия")
+        app.wait_until(
+            lambda: "active highlight pulse started (active=1"
+            in app.shell(["logcat", "-d", "-s", "PocketSessions:V"]),
+            timeout=10, what="active highlight pulse to start")
+        ys = {"active": _row_center_y(app, "Активная сессия"),
+              "idle": _row_center_y(app, "Старая сессия")}
+        samples = _sample_rows(app, ys, count=14, pause=0.05)
+        active = samples["active"]
+        idle = samples["idle"]
+        active_range = _rgb_range(active)
+        idle_range = _rgb_range(idle)
+        log.info("active row pixels (pulse): %s; range=%s", active, active_range)
+        log.info("idle row pixels (pulse): %s; range=%s", idle, idle_range)
+        assert max(active_range) >= 12, active
+        assert max(idle_range) <= 2, idle
+        assert all(c[2] > c[0] for c in active), active
+        assert all(c[2] - c[0] <= 3 for c in idle), idle
+
+        # The pulse stops when the list goes to background and restarts on return.
+        app.tap_text("Активная сессия")
+        app.wait_text("Привет, агент!", timeout=25)
+        app.wait_until(
+            lambda: "active highlight pulse stopped (active=1, resumed=false)"
+            in app.shell(["logcat", "-d", "-s", "PocketSessions:V"]),
+            timeout=5, what="pulse to stop when the list is paused")
+        app.d.press("back")
+        app.wait_text("Сессии OpenCode")
+        app.wait_until(
+            lambda: app.shell(["logcat", "-d", "-s", "PocketSessions:V"]).count(
+                "active highlight pulse started") >= 2,
+            timeout=10, what="pulse to restart on return")
+    finally:
+        app.shell(["settings", "put", "global", "animator_duration_scale", "0"])

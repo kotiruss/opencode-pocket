@@ -33,6 +33,7 @@ final class Ui {
     static int COLOR_BODY = 0xFF333333;
     static int COLOR_INPUT_BG = 0xFFF4F4F4;
     static int COLOR_BTN_BG = 0xFFE8E8E8;
+    static int COLOR_ACTIVE_BG = 0xFFD2E3FF;
 
     private static boolean dark = false;
 
@@ -66,6 +67,7 @@ final class Ui {
             COLOR_BODY = 0xFFCFCFCF;
             COLOR_INPUT_BG = 0xFF2A2A2A;
             COLOR_BTN_BG = 0xFF2D2D2D;
+            COLOR_ACTIVE_BG = 0xFF203652;
         } else {
             COLOR_BG = 0xFFFFFFFF;
             COLOR_TEXT = 0xFF111111;
@@ -83,6 +85,7 @@ final class Ui {
             COLOR_BODY = 0xFF333333;
             COLOR_INPUT_BG = 0xFFF4F4F4;
             COLOR_BTN_BG = 0xFFE8E8E8;
+            COLOR_ACTIVE_BG = 0xFFD2E3FF;
         }
     }
 

@@ -37,7 +37,7 @@ log = get_logger("test")
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = APK_PACKAGE
-LOGCAT_TAGS = ("PocketSession:V", "PocketApi:V", "AndroidRuntime:E")
+LOGCAT_TAGS = ("PocketSession:V", "PocketSessions:V", "PocketApi:V", "AndroidRuntime:E")
 _LOGGED_STARTUPS = set()
 
 

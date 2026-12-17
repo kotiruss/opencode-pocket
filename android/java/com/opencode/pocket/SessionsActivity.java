@@ -1,5 +1,6 @@
 package com.opencode.pocket;
 
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
@@ -7,12 +8,15 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.graphics.Color;
 import android.os.Bundle;
 import android.os.Handler;
 import android.text.InputType;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.animation.AccelerateDecelerateInterpolator;
 import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.EditText;
@@ -32,12 +36,23 @@ import java.util.concurrent.Executors;
 
 /** Session list: tap to open, long-press for pin/archive/rename/delete, archive view toggle. */
 public class SessionsActivity extends Activity {
+    private static final String TAG = "PocketSessions";
     private static final int REFRESH_MS = 15000;
+    // Soft breathing highlight for active sessions: pulse between 25% and 100%
+    // of Ui.COLOR_ACTIVE_BG mixed into the row background (one way takes 1.2 s).
+    private static final float PULSE_MIN = 0.25f;
+    private static final float PULSE_MAX = 1.0f;
+    private static final float PULSE_STATIC = 0.75f;
+    private static final long PULSE_MS = 1200L;
 
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler();
     private final ArrayList<SessionItem> items = new ArrayList<SessionItem>();
     private SessionAdapter adapter;
+    private ListView listView;
+    private ValueAnimator pulseAnimator;
+    private float pulse = PULSE_STATIC;
+    private boolean pulseStaticLogged = false;
     private TextView headingView;
     private TextView statusView;
     private Button newButton;
@@ -116,8 +131,9 @@ public class SessionsActivity extends Activity {
                 row.addView(title, Ui.matchWrap());
                 row.addView(meta, Ui.matchWrap());
             }
-            row.setBackgroundColor(Ui.COLOR_BG);
             SessionItem s = items.get(position);
+            row.setTag(Boolean.valueOf(s.active));
+            row.setBackgroundColor(s.active ? activeRowColor(pulse) : Ui.COLOR_BG);
             title.setText((s.pinned ? "★ " : "") + s.title);
             title.setTextColor(s.active ? Ui.COLOR_BLUE : Ui.COLOR_TEXT);
             StringBuilder sb = new StringBuilder();
@@ -213,12 +229,12 @@ public class SessionsActivity extends Activity {
         statusView = Ui.text(this, "Загрузка…", 12, Ui.COLOR_MUTED, false);
         root.addView(statusView, Ui.matchWrap());
 
-        ListView list = new ListView(this);
-        list.setBackgroundColor(Ui.COLOR_BG);
-        list.setCacheColorHint(Ui.COLOR_BG);
+        listView = new ListView(this);
+        listView.setBackgroundColor(Ui.COLOR_BG);
+        listView.setCacheColorHint(Ui.COLOR_BG);
         adapter = new SessionAdapter();
-        list.setAdapter(adapter);
-        list.setOnItemClickListener(new android.widget.AdapterView.OnItemClickListener() {
+        listView.setAdapter(adapter);
+        listView.setOnItemClickListener(new android.widget.AdapterView.OnItemClickListener() {
             public void onItemClick(android.widget.AdapterView<?> parent, View view, int position, long id) {
                 if (position < 0 || position >= items.size()) {
                     return;
@@ -226,7 +242,7 @@ public class SessionsActivity extends Activity {
                 openSession(items.get(position));
             }
         });
-        list.setOnItemLongClickListener(new android.widget.AdapterView.OnItemLongClickListener() {
+        listView.setOnItemLongClickListener(new android.widget.AdapterView.OnItemLongClickListener() {
             public boolean onItemLongClick(android.widget.AdapterView<?> parent, View view, int position, long id) {
                 if (position < 0 || position >= items.size()) {
                     return true;
@@ -235,7 +251,7 @@ public class SessionsActivity extends Activity {
                 return true;
             }
         });
-        root.addView(list, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        root.addView(listView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         newButton.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
@@ -268,6 +284,7 @@ public class SessionsActivity extends Activity {
                 applyArchiveUi();
                 items.clear();
                 adapter.notifyDataSetChanged();
+                updatePulseAnimation();
                 reloadSessions(true);
             }
         });
@@ -464,6 +481,7 @@ public class SessionsActivity extends Activity {
         }
         resumed = true;
         handlePendingInstall();
+        updatePulseAnimation();
         reloadSessions(items.isEmpty());
         maybeAutoCheckUpdate();
     }
@@ -472,6 +490,7 @@ public class SessionsActivity extends Activity {
     protected void onPause() {
         super.onPause();
         resumed = false;
+        updatePulseAnimation();
         ui.removeCallbacks(autoRefresh);
         ui.removeCallbacks(autoUpdateCheck);
     }
@@ -479,6 +498,10 @@ public class SessionsActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        if (pulseAnimator != null) {
+            pulseAnimator.cancel();
+            pulseAnimator = null;
+        }
         ui.removeCallbacksAndMessages(null);
         if (downloadDialog != null) {
             try {
@@ -500,6 +523,98 @@ public class SessionsActivity extends Activity {
         }
         ui.removeCallbacks(autoRefresh);
         ui.postDelayed(autoRefresh, delayMs);
+    }
+
+    // ------------------------------------------------- active row highlight
+    private int activeCount() {
+        int count = 0;
+        for (int i = 0; i < items.size(); i++) {
+            if (items.get(i).active) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private boolean animationsEnabled() {
+        try {
+            return ValueAnimator.areAnimatorsEnabled();
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    /**
+     * Runs one shared animator only while the list is visible and has active
+     * sessions; when animations are turned off in system settings (accessibility
+     * or battery saver) active rows keep a static highlight instead.
+     */
+    private void updatePulseAnimation() {
+        int active = activeCount();
+        boolean canRun = resumed && !isFinishing() && !isDestroyed() && active > 0;
+        boolean animate = canRun && animationsEnabled();
+        if (animate) {
+            pulseStaticLogged = false;
+            if (pulseAnimator == null) {
+                Log.i(TAG, "active highlight pulse started (active=" + active + ", duration=" + PULSE_MS + "ms)");
+                pulseAnimator = ValueAnimator.ofFloat(PULSE_MIN, PULSE_MAX);
+                pulseAnimator.setDuration(PULSE_MS);
+                pulseAnimator.setRepeatCount(ValueAnimator.INFINITE);
+                pulseAnimator.setRepeatMode(ValueAnimator.REVERSE);
+                pulseAnimator.setInterpolator(new AccelerateDecelerateInterpolator());
+                pulseAnimator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                    public void onAnimationUpdate(ValueAnimator animation) {
+                        pulse = (Float) animation.getAnimatedValue();
+                        applyPulseToRows();
+                    }
+                });
+                pulseAnimator.start();
+            }
+            return;
+        }
+        if (pulseAnimator != null) {
+            pulseAnimator.cancel();
+            pulseAnimator = null;
+            pulse = PULSE_STATIC;
+            applyPulseToRows();
+            Log.i(TAG, "active highlight pulse stopped (active=" + active + ", resumed=" + resumed + ")");
+        } else if (pulse != PULSE_STATIC) {
+            pulse = PULSE_STATIC;
+            applyPulseToRows();
+        }
+        if (canRun && !animationsEnabled()) {
+            if (!pulseStaticLogged) {
+                pulseStaticLogged = true;
+                Log.i(TAG, "active highlight static: animations disabled (active=" + active + ")");
+            }
+        } else {
+            pulseStaticLogged = false;
+        }
+    }
+
+    private void applyPulseToRows() {
+        if (listView == null) {
+            return;
+        }
+        int color = activeRowColor(pulse);
+        int count = listView.getChildCount();
+        for (int i = 0; i < count; i++) {
+            View child = listView.getChildAt(i);
+            if (child != null && Boolean.TRUE.equals(child.getTag())) {
+                child.setBackgroundColor(color);
+            }
+        }
+    }
+
+    private static int activeRowColor(float value) {
+        float t = Math.max(0f, Math.min(1f, value));
+        int from = Ui.COLOR_BG;
+        int to = Ui.COLOR_ACTIVE_BG;
+        int a = (int) (Color.alpha(from) + (Color.alpha(to) - Color.alpha(from)) * t + 0.5f);
+        int r = (int) (Color.red(from) + (Color.red(to) - Color.red(from)) * t + 0.5f);
+        int g = (int) (Color.green(from) + (Color.green(to) - Color.green(from)) * t + 0.5f);
+        int b = (int) (Color.blue(from) + (Color.blue(to) - Color.blue(from)) * t + 0.5f);
+        return Color.argb(a, r, g, b);
     }
 
     private static boolean isTransient(int status) {
@@ -620,6 +735,7 @@ public class SessionsActivity extends Activity {
                             items.addAll(parsed);
                             adapter.notifyDataSetChanged();
                             updateStatusText(activeCount);
+                            updatePulseAnimation();
                             scheduleRefresh();
                         }
                     });
