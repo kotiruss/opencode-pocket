@@ -93,6 +93,12 @@ def run_tunnel(port: int = config.DEFAULT_PORT, host: str = config.DEFAULT_HOST,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace", bufsize=1, **kwargs,
     )
+    cf_pid_file = config.state_dir() / "cloudflared.pid"
+    try:
+        cf_pid_file.parent.mkdir(parents=True, exist_ok=True)
+        cf_pid_file.write_text(str(proc.pid), encoding="utf-8")
+    except OSError:
+        pass
     url = ""
     saved_path = config.public_url_file()
     try:
@@ -124,6 +130,11 @@ def run_tunnel(port: int = config.DEFAULT_PORT, host: str = config.DEFAULT_HOST,
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+        try:
+            if cf_pid_file.read_text(encoding="utf-8").strip() == str(proc.pid):
+                cf_pid_file.unlink()
+        except OSError:
+            pass
         if url:
             try:
                 if saved_path.read_text(encoding="utf-8").strip() == url:

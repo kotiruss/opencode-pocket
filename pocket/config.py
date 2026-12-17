@@ -27,6 +27,10 @@ def state_dir() -> Path:
     return Path(base) / APP_NAME
 
 
+def logs_dir() -> Path:
+    return state_dir() / "logs"
+
+
 def state_file() -> Path:
     return state_dir() / "state.json"
 

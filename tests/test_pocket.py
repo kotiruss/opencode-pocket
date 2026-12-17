@@ -1,4 +1,6 @@
+import contextlib
 import http.client
+import io
 import json
 import os
 import tempfile
@@ -8,7 +10,7 @@ import unittest
 import urllib.parse
 from pathlib import Path
 
-from pocket import render
+from pocket import render, tui
 from pocket.auth import Auth, hash_password, verify_password, generate_password, parse_cookie
 from pocket.oc import OCError
 from pocket.store import Store
@@ -604,6 +606,62 @@ class WebTests(unittest.TestCase):
         self.assertEqual(location, "/login")
         status, _, _, location = self.req("GET", "/", cookie=cookie)
         self.assertEqual(status, 303)
+
+
+class TuiTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.tmp.name) / "state.json")
+        self.auth = Auth(self.store)
+        self._old_color = tui.STATE["color"]
+        tui.use_color(False)
+
+    def tearDown(self):
+        tui.use_color(self._old_color)
+        self.tmp.cleanup()
+
+    def test_boxes_stay_aligned_with_colour_and_truncation(self):
+        tui.use_color(True)
+        colored = tui.box([
+            "ok",
+            tui.paint("я" * 500, "green"),
+            "  " + "x" * 300,
+        ], title="заголовок", footer=tui.paint("подвал", "dim")).splitlines()
+        self.assertTrue(any("\033[" in line for line in colored))
+        for line in colored:
+            self.assertEqual(tui._visible_len(line), tui.width(), line)
+        tui.use_color(False)
+        plain = tui.box(["a" * 300], title="t", footer="f").splitlines()
+        for line in plain:
+            self.assertEqual(len(line), tui.width(), line)
+        self.assertNotIn("\033[", "\n".join(plain))
+        self.assertIn("…", plain[1])
+
+    def test_new_password_prompt_retries_and_saves(self):
+        answers = iter(["one", "two", "short", "short", "long-enough-1", "long-enough-1"])
+        old_reader = tui._read_secret
+        tui._read_secret = lambda prompt: next(answers)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertTrue(tui._prompt_new_password(self.auth, first_run=True))
+        finally:
+            tui._read_secret = old_reader
+        self.assertTrue(self.auth.check_password("long-enough-1"))
+        self.assertFalse(self.auth.check_password("short"))
+
+    def test_new_password_prompt_handles_eof(self):
+        old_reader = tui._read_secret
+
+        def broken(prompt):
+            raise EOFError
+
+        tui._read_secret = broken
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertFalse(tui._prompt_new_password(self.auth, first_run=True))
+        finally:
+            tui._read_secret = old_reader
+        self.assertFalse(self.auth.has_password)
 
 
 if __name__ == "__main__":
