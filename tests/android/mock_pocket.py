@@ -31,7 +31,7 @@ MAX_IMAGES = 4
 PROMPT_MAX = 20000
 IMAGE_MIMES = ("image/jpeg", "image/png", "image/gif", "image/webp")
 TOKEN = "test-token-0123456789"
-INSTALLED_VERSION = "0.3.6"
+INSTALLED_VERSION = "0.3.7"
 SID_RE = r"^[A-Za-z0-9_-]+$"
 APK_PACKAGE = "com.opencode.pocket"
 
@@ -272,7 +272,7 @@ class MockPocket:
             "sha256": sha,
             "page_url": f"https://github.com/kotiruss/opencode-pocket/releases/tag/v{self.latest_version}",
             "download": "/api/m/app/download",
-            "server_version": "0.5.6",
+            "server_version": "0.5.7",
         }
 
     def _apk_bytes(self):

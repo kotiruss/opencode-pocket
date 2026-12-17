@@ -191,7 +191,7 @@ def test_update_check_reports_installed_version_by_default(server):
     base = f"http://127.0.0.1:{server.port}"
     status, body = call(base, "GET", "/api/m/app/update")
     assert status == 200
-    assert body["latest_version"] == "0.3.6"
+    assert body["latest_version"] == "0.3.7"
     assert body["download"] == "/api/m/app/download"
     status, _ = call(base, "GET", "/api/m/app/download")
     assert status == 404

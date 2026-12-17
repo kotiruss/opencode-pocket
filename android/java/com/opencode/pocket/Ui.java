@@ -135,9 +135,11 @@ final class Ui {
         b.setTextColor(COLOR_TEXT);
         b.setBackgroundColor(COLOR_BTN_BG);
         b.setAllCaps(false);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
         b.setMinHeight(0);
         b.setMinimumHeight(0);
-        b.setPadding(dp(c, 6), dp(c, 6), dp(c, 6), dp(c, 6));
+        b.setPadding(dp(c, 9), dp(c, 7), dp(c, 9), dp(c, 7));
         return b;
     }
 

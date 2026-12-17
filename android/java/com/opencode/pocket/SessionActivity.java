@@ -191,17 +191,23 @@ public class SessionActivity extends Activity {
         titleView.setEllipsize(TextUtils.TruncateAt.END);
         root.addView(titleView, Ui.matchWrap());
 
-        metaView = Ui.text(this, "", 12, Ui.COLOR_MUTED, false);
+        metaView = Ui.text(this, "", 11, Ui.COLOR_MUTED, false);
+        metaView.setSingleLine(true);
+        metaView.setEllipsize(TextUtils.TruncateAt.END);
+        metaView.setVisibility(View.GONE);
         root.addView(metaView, Ui.matchWrap());
 
         usageView = Ui.text(this, "", 12, Ui.COLOR_MUTED, false);
+        usageView.setVisibility(View.GONE);
         root.addView(usageView, Ui.matchWrap());
 
         statusView = Ui.text(this, "", 12, Ui.COLOR_MUTED, false);
+        statusView.setVisibility(View.GONE);
         root.addView(statusView, Ui.matchWrap());
 
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
+        buttons.setGravity(Gravity.CENTER_VERTICAL);
         commandsButton = Ui.button(this, "Команды");
         commandsButton.setTextColor(Ui.COLOR_BLUE);
         themeButton = Ui.button(this, Prefs.isDark(this) ? "Светлая" : "Тёмная");
@@ -211,11 +217,15 @@ public class SessionActivity extends Activity {
         commandsButton.setTextSize(12);
         themeButton.setTextSize(12);
         stopButton.setTextSize(12);
-        buttons.addView(commandsButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        buttons.addView(themeButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        buttons.addView(stopButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        buttons.addView(commandsButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams themeLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        Ui.setMargins(themeLp, Ui.dp(this, 6), 0, 0, 0);
+        buttons.addView(themeButton, themeLp);
+        View buttonsSpacer = new View(this);
+        buttons.addView(buttonsSpacer, new LinearLayout.LayoutParams(0, 1, 1f));
+        buttons.addView(stopButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams buttonsLp = Ui.matchWrap();
-        Ui.setMargins(buttonsLp, 0, Ui.dp(this, 2), 0, Ui.dp(this, 4));
+        Ui.setMargins(buttonsLp, 0, Ui.dp(this, 3), 0, Ui.dp(this, 4));
         root.addView(buttons, buttonsLp);
 
         scroll = new ScrollView(this);
@@ -258,11 +268,15 @@ public class SessionActivity extends Activity {
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         input.setMinLines(1);
         input.setMaxLines(3);
-        inputRow.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        Ui.setMargins(inputLp, 0, 0, Ui.dp(this, 4), 0);
+        inputRow.addView(input, inputLp);
         photoButton = Ui.button(this, "Фото");
         photoButton.setTextSize(12);
         photoButton.setTextColor(Ui.COLOR_BLUE);
-        inputRow.addView(photoButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams photoLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        Ui.setMargins(photoLp, 0, 0, Ui.dp(this, 4), 0);
+        inputRow.addView(photoButton, photoLp);
         sendButton = Ui.button(this, "Отправить");
         inputRow.addView(sendButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(inputRow, Ui.matchWrap());
@@ -859,6 +873,7 @@ public class SessionActivity extends Activity {
     private void setStatus(int color, String text) {
         statusView.setTextColor(color);
         statusView.setText(text);
+        statusView.setVisibility(text == null || text.length() == 0 ? View.GONE : View.VISIBLE);
     }
 
     private void handleUnauthorized() {
@@ -1037,6 +1052,7 @@ public class SessionActivity extends Activity {
             meta.append(updatedText);
         }
         metaView.setText(meta.toString());
+        metaView.setVisibility(meta.length() > 0 ? View.VISIBLE : View.GONE);
 
         StringBuilder usage = new StringBuilder();
         if (costText.length() > 0 || tokensText.length() > 0) {
