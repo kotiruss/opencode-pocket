@@ -2,16 +2,20 @@ package com.opencode.pocket;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ProgressBar;
@@ -26,7 +30,7 @@ import java.util.ArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** Session list with search-less simple refresh; tap to open a session. */
+/** Session list: tap to open, long-press for pin/archive/rename/delete, archive view toggle. */
 public class SessionsActivity extends Activity {
     private static final int REFRESH_MS = 15000;
 
@@ -34,13 +38,17 @@ public class SessionsActivity extends Activity {
     private final Handler ui = new Handler();
     private final ArrayList<SessionItem> items = new ArrayList<SessionItem>();
     private SessionAdapter adapter;
+    private TextView headingView;
     private TextView statusView;
     private Button newButton;
     private Button refreshButton;
     private Button themeButton;
+    private Button archiveButton;
     private Button updateButton;
     private boolean resumed = false;
     private boolean loading = false;
+    private boolean pendingReload = false;
+    private boolean archiveView = false;
     private boolean busyCreate = false;
     private boolean hasLoadedOnce = false;
     private boolean builtDark = false;
@@ -73,6 +81,8 @@ public class SessionsActivity extends Activity {
         String usageShort = "";
         boolean active = false;
         boolean failed = false;
+        boolean pinned = false;
+        boolean archived = false;
     }
 
     private class SessionAdapter extends BaseAdapter {
@@ -108,7 +118,7 @@ public class SessionsActivity extends Activity {
             }
             row.setBackgroundColor(Ui.COLOR_BG);
             SessionItem s = items.get(position);
-            title.setText(s.title);
+            title.setText((s.pinned ? "★ " : "") + s.title);
             title.setTextColor(s.active ? Ui.COLOR_BLUE : Ui.COLOR_TEXT);
             StringBuilder sb = new StringBuilder();
             if (s.status.length() > 0) {
@@ -146,7 +156,16 @@ public class SessionsActivity extends Activity {
         Ui.useTheme(this);
         Ui.applyWindow(this);
         builtDark = Prefs.isDark(this);
+        if (savedInstanceState != null) {
+            archiveView = savedInstanceState.getBoolean("archive_view", false);
+        }
         buildUi();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean("archive_view", archiveView);
     }
 
     private void buildUi() {
@@ -159,11 +178,18 @@ public class SessionsActivity extends Activity {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView heading = Ui.text(this, "Сессии OpenCode", 19, Ui.COLOR_TEXT, true);
-        header.addView(heading, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        headingView = Ui.text(this, "Сессии OpenCode", 19, Ui.COLOR_TEXT, true);
+        header.addView(headingView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        archiveButton = Ui.button(this, "Архив");
+        archiveButton.setTextSize(11);
+        LinearLayout.LayoutParams archiveLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        Ui.setMargins(archiveLp, 0, 0, Ui.dp(this, 3), 0);
+        header.addView(archiveButton, archiveLp);
         updateButton = Ui.button(this, "Обновить APK");
         updateButton.setTextSize(11);
-        header.addView(updateButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams updateLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        Ui.setMargins(updateLp, 0, 0, Ui.dp(this, 3), 0);
+        header.addView(updateButton, updateLp);
         root.addView(header, Ui.matchWrap());
 
         LinearLayout buttons = new LinearLayout(this);
@@ -197,11 +223,16 @@ public class SessionsActivity extends Activity {
                 if (position < 0 || position >= items.size()) {
                     return;
                 }
-                SessionItem item = items.get(position);
-                Intent intent = new Intent(SessionsActivity.this, SessionActivity.class);
-                intent.putExtra("sid", item.id);
-                intent.putExtra("title", item.title);
-                startActivity(intent);
+                openSession(items.get(position));
+            }
+        });
+        list.setOnItemLongClickListener(new android.widget.AdapterView.OnItemLongClickListener() {
+            public boolean onItemLongClick(android.widget.AdapterView<?> parent, View view, int position, long id) {
+                if (position < 0 || position >= items.size()) {
+                    return true;
+                }
+                showSessionActions(items.get(position));
+                return true;
             }
         });
         root.addView(list, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -213,7 +244,7 @@ public class SessionsActivity extends Activity {
         });
         refreshButton.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
-                loadSessions(true);
+                reloadSessions(true);
             }
         });
         themeButton.setOnClickListener(new View.OnClickListener() {
@@ -231,8 +262,196 @@ public class SessionsActivity extends Activity {
                 checkForUpdate(true);
             }
         });
+        archiveButton.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                archiveView = !archiveView;
+                applyArchiveUi();
+                items.clear();
+                adapter.notifyDataSetChanged();
+                reloadSessions(true);
+            }
+        });
 
+        applyArchiveUi();
         setContentView(root);
+    }
+
+    private void applyArchiveUi() {
+        if (archiveButton != null) {
+            archiveButton.setText(archiveView ? "К сессиям" : "Архив");
+        }
+        if (headingView != null) {
+            headingView.setText(archiveView ? "Архив" : "Сессии OpenCode");
+        }
+        if (newButton != null) {
+            newButton.setVisibility(archiveView ? View.GONE : View.VISIBLE);
+        }
+    }
+
+    private void openSession(SessionItem item) {
+        Intent intent = new Intent(SessionsActivity.this, SessionActivity.class);
+        intent.putExtra("sid", item.id);
+        intent.putExtra("title", item.title);
+        startActivity(intent);
+    }
+
+    // ------------------------------------------------------ session management
+    private void showSessionActions(final SessionItem item) {
+        final ArrayList<String> labels = new ArrayList<String>();
+        final ArrayList<String> actions = new ArrayList<String>();
+        labels.add("Открыть");
+        actions.add("open");
+        if (!archiveView) {
+            if (item.pinned) {
+                labels.add("Открепить");
+                actions.add("unpin");
+            } else {
+                labels.add("Закрепить сверху");
+                actions.add("pin");
+            }
+        }
+        if (archiveView || item.archived) {
+            labels.add("Вернуть из архива");
+            actions.add("restore");
+        } else {
+            labels.add("В архив");
+            actions.add("archive");
+        }
+        labels.add("Переименовать");
+        actions.add("rename");
+        labels.add("Скопировать ID");
+        actions.add("copy_id");
+        labels.add("Удалить");
+        actions.add("delete");
+        final String[] labelArr = labels.toArray(new String[0]);
+        Ui.dialogBuilder(this)
+                .setTitle(item.title)
+                .setItems(labelArr, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface dialog, int which) {
+                        String action = actions.get(which);
+                        String sidPath = "/api/m/session/" + ApiClient.urlEncode(item.id);
+                        if ("open".equals(action)) {
+                            openSession(item);
+                        } else if ("pin".equals(action)) {
+                            runSessionAction("POST", sidPath + "/pin", new JSONObject(), "Закреплено сверху");
+                        } else if ("unpin".equals(action)) {
+                            runSessionAction("POST", sidPath + "/unpin", new JSONObject(), "Откреплено");
+                        } else if ("archive".equals(action)) {
+                            runSessionAction("POST", sidPath + "/archive", new JSONObject(), "Сессия перемещена в архив");
+                        } else if ("restore".equals(action)) {
+                            runSessionAction("POST", sidPath + "/restore", new JSONObject(), "Сессия возвращена из архива");
+                        } else if ("rename".equals(action)) {
+                            showRenameDialog(item);
+                        } else if ("copy_id".equals(action)) {
+                            copySessionId(item);
+                        } else if ("delete".equals(action)) {
+                            confirmDeleteSession(item);
+                        }
+                    }
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void copySessionId(SessionItem item) {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("session id", item.id));
+                Toast.makeText(this, "ID скопирован: " + item.id, Toast.LENGTH_SHORT).show();
+            }
+        } catch (Throwable e) {
+            Toast.makeText(this, "Не удалось скопировать ID", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void showRenameDialog(final SessionItem item) {
+        final EditText input = Ui.edit(this, "Название сессии", InputType.TYPE_CLASS_TEXT);
+        input.setSingleLine(true);
+        input.setText(item.title);
+        input.setSelection(input.getText().length());
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int side = Ui.dp(this, 20);
+        box.setPadding(side, Ui.dp(this, 8), side, 0);
+        box.addView(input, Ui.matchWrap());
+        Ui.dialogBuilder(this)
+                .setTitle("Переименовать сессию")
+                .setView(box)
+                .setPositiveButton("Сохранить", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface dialog, int which) {
+                        String title = input.getText().toString().trim();
+                        if (title.length() == 0) {
+                            Toast.makeText(SessionsActivity.this, "Название не может быть пустым", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        JSONObject body = new JSONObject();
+                        try {
+                            body.put("title", title);
+                        } catch (Throwable ignored) {
+                        }
+                        runSessionAction("POST", "/api/m/session/" + ApiClient.urlEncode(item.id) + "/rename",
+                                body, "Сессия переименована");
+                    }
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void confirmDeleteSession(final SessionItem item) {
+        Ui.dialogBuilder(this)
+                .setTitle("Удалить сессию?")
+                .setMessage("Сессия «" + item.title + "» и её дочерние сессии будут удалены без возможности восстановления.")
+                .setPositiveButton("Удалить", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface dialog, int which) {
+                        runSessionAction("DELETE", "/api/m/session/" + ApiClient.urlEncode(item.id),
+                                null, "Сессия удалена");
+                    }
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void runSessionAction(final String method, final String path, final JSONObject body,
+                                  final String okMessage) {
+        ui.removeCallbacks(autoRefresh);
+        statusView.setTextColor(Ui.COLOR_MUTED);
+        statusView.setText("Выполняется…");
+        final String base = Prefs.getBaseUrl(this);
+        final String token = Prefs.getToken(this);
+        io.execute(new Runnable() {
+            public void run() {
+                try {
+                    ApiClient.request(method, base, token, path, body);
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            if (isFinishing() || isDestroyed()) {
+                                return;
+                            }
+                            Toast.makeText(SessionsActivity.this, okMessage, Toast.LENGTH_SHORT).show();
+                            reloadSessions(false);
+                        }
+                    });
+                } catch (final ApiException e) {
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            if (isFinishing() || isDestroyed()) {
+                                return;
+                            }
+                            if (e.status == 401) {
+                                handleUnauthorized();
+                                return;
+                            }
+                            String message = e.getMessage() == null ? "неизвестная ошибка" : e.getMessage();
+                            statusView.setTextColor(Ui.COLOR_ERR);
+                            statusView.setText("Ошибка: " + message);
+                            Toast.makeText(SessionsActivity.this, "Ошибка: " + message, Toast.LENGTH_LONG).show();
+                            scheduleRefresh();
+                        }
+                    });
+                }
+            }
+        });
     }
 
     @Override
@@ -245,7 +464,7 @@ public class SessionsActivity extends Activity {
         }
         resumed = true;
         handlePendingInstall();
-        loadSessions(items.isEmpty());
+        reloadSessions(items.isEmpty());
         maybeAutoCheckUpdate();
     }
 
@@ -329,6 +548,8 @@ public class SessionsActivity extends Activity {
             s.usageShort = o.optString("usage_short", "");
             s.active = o.optBoolean("active", false);
             s.failed = "ошибка".equals(s.status);
+            s.pinned = o.optBoolean("pinned", false);
+            s.archived = o.optBoolean("archived", false);
             if (s.id.length() > 0) {
                 list.add(s);
             }
@@ -336,11 +557,39 @@ public class SessionsActivity extends Activity {
         return list;
     }
 
+    private void reloadSessions(boolean showLoading) {
+        if (loading) {
+            pendingReload = true;
+            if (showLoading) {
+                statusView.setTextColor(Ui.COLOR_MUTED);
+                statusView.setText("Загрузка…");
+            }
+            return;
+        }
+        loadSessions(showLoading);
+    }
+
+    private void updateStatusText(int activeCount) {
+        String msg;
+        if (archiveView) {
+            msg = items.isEmpty() ? "Архив пуст" : "В архиве: " + items.size();
+        } else {
+            msg = "Сессий: " + items.size();
+            if (activeCount > 0) {
+                msg += " · выполняется: " + activeCount;
+            }
+        }
+        statusView.setTextColor(Ui.COLOR_MUTED);
+        statusView.setText(msg);
+    }
+
     private void loadSessions(boolean showLoading) {
         if (loading) {
             return;
         }
         loading = true;
+        final boolean wantArchive = archiveView;
+        final String path = wantArchive ? "/api/m/sessions?archived=1" : "/api/m/sessions";
         if (showLoading) {
             statusView.setTextColor(Ui.COLOR_MUTED);
             statusView.setText("Загрузка…");
@@ -351,37 +600,43 @@ public class SessionsActivity extends Activity {
         io.execute(new Runnable() {
             public void run() {
                 try {
-                    final JSONObject res = ApiClient.get(base, token, "/api/m/sessions");
+                    final JSONObject res = ApiClient.get(base, token, path);
                     final ArrayList<SessionItem> parsed = parseSessions(res);
                     final int activeCount = res.optInt("active", 0);
                     runOnUiThread(new Runnable() {
                         public void run() {
-                            if (isFinishing()) {
+                            if (isFinishing() || isDestroyed()) {
                                 return;
                             }
                             loading = false;
                             refreshButton.setEnabled(true);
+                            if (wantArchive != archiveView || pendingReload) {
+                                pendingReload = false;
+                                loadSessions(false);
+                                return;
+                            }
                             hasLoadedOnce = true;
                             items.clear();
                             items.addAll(parsed);
                             adapter.notifyDataSetChanged();
-                            String msg = "Сессий: " + items.size();
-                            if (activeCount > 0) {
-                                msg += " · выполняется: " + activeCount;
-                            }
-                            statusView.setTextColor(Ui.COLOR_MUTED);
-                            statusView.setText(msg);
+                            updateStatusText(activeCount);
                             scheduleRefresh();
                         }
                     });
                 } catch (final ApiException e) {
                     runOnUiThread(new Runnable() {
                         public void run() {
-                            if (isFinishing()) {
+                            if (isFinishing() || isDestroyed()) {
                                 return;
                             }
                             loading = false;
                             refreshButton.setEnabled(true);
+                            if (e.status != 401 && (wantArchive != archiveView || pendingReload)) {
+                                pendingReload = false;
+                                loadSessions(false);
+                                return;
+                            }
+                            pendingReload = false;
                             if (e.status == 401) {
                                 handleUnauthorized();
                                 return;

@@ -20,6 +20,7 @@ def _defaults() -> dict:
         "sessions": {},
         "pair_tokens": {},
         "lockout": {},
+        "session_pins": {},
     }
 
 
@@ -70,7 +71,7 @@ class Store:
                 pass
         if not data.get("secret"):
             data["secret"] = secrets.token_hex(32)
-        for key in ("sessions", "pair_tokens", "lockout"):
+        for key in ("sessions", "pair_tokens", "lockout", "session_pins"):
             if not isinstance(data.get(key), dict):
                 data[key] = {}
         return data

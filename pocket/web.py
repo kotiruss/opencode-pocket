@@ -112,6 +112,24 @@ def _mobile_forms(forms) -> list[dict]:
     return result
 
 
+def _pinned_ids(store: Store) -> set[str]:
+    with store._lock:
+        store.refresh()
+        pins = store.data.get("session_pins") or {}
+        return {str(sid) for sid, ts in pins.items() if ts}
+
+
+def _set_pinned(store: Store, sid: str, pinned: bool) -> None:
+    with store._lock:
+        store.refresh()
+        pins = store.data.setdefault("session_pins", {})
+        if pinned:
+            pins[sid] = int(time.time() * 1000)
+        else:
+            pins.pop(sid, None)
+        store.save()
+
+
 def _collect_directories(oc: OpenCodeClient) -> list[str]:
     dirs: list[str] = []
     try:
@@ -296,6 +314,9 @@ class PocketHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         self._dispatch("POST")
 
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._dispatch("DELETE")
+
     def _dispatch(self, method: str) -> None:
         try:
             self._route(method)
@@ -405,7 +426,7 @@ class PocketHandler(BaseHTTPRequestHandler):
 
         if method == "GET" and path == "/":
             q = " ".join(param("q").split())[:200]
-            sessions = oc.list_sessions(limit=SESSIONS_LIMIT, search=q or None)
+            sessions = oc.list_sessions(limit=SESSIONS_LIMIT, search=q or None, archived=False)
             active = oc.active_ids()
             self._html(200, render.render_home(sessions, active, csrf, query=q))
             return
@@ -623,13 +644,16 @@ class PocketHandler(BaseHTTPRequestHandler):
 
             if path == "/api/m/sessions" and method == "GET":
                 q = " ".join(param("q").split())[:200]
-                raw = oc.list_sessions(limit=SESSIONS_LIMIT, search=q or None)
+                archive_view = param("archived") in ("1", "true", "yes")
+                pinned_ids = _pinned_ids(self.server.store)
+                raw = oc.list_sessions(limit=SESSIONS_LIMIT, search=q or None, archived=archive_view)
                 active = oc.active_ids()
                 sessions = []
                 for s in raw:
                     sid = s.get("id") or ""
                     _cls, label = render._status_label(s, active)
-                    updated = (s.get("time") or {}).get("updated") or 0
+                    times = s.get("time") or {}
+                    updated = times.get("updated") or 0
                     directory = (s.get("location") or {}).get("directory") or ""
                     usage = render.session_usage(s)
                     sessions.append({
@@ -647,8 +671,18 @@ class PocketHandler(BaseHTTPRequestHandler):
                         "tokens": usage["tokens"],
                         "tokens_text": usage["tokens_text"],
                         "usage_short": usage["usage_short"],
+                        "pinned": sid in pinned_ids,
+                        "archived": bool(times.get("archived")),
                     })
-                self._json(200, {"sessions": sessions, "active": len(active)})
+                if not archive_view:
+                    # Stable sort: pinned sessions go first, the rest keep OpenCode order.
+                    sessions.sort(key=lambda item: 0 if item["pinned"] else 1)
+                self._json(200, {
+                    "sessions": sessions,
+                    "active": len(active),
+                    "archive": archive_view,
+                    "pinned": sum(1 for item in sessions if item["pinned"]),
+                })
                 return
 
             if path == "/api/m/projects" and method == "GET":
@@ -673,7 +707,8 @@ class PocketHandler(BaseHTTPRequestHandler):
                 return
 
             m = re.match(
-                r"^/api/m/session/([^/]+)(?:/(send|interrupt|permission|command|commands|form/reply|form/cancel))?$",
+                r"^/api/m/session/([^/]+)(?:/(send|interrupt|permission|command|commands|form/reply|form/cancel"
+                r"|rename|archive|restore|pin|unpin|delete))?$",
                 path,
             )
             if m:
@@ -715,7 +750,8 @@ class PocketHandler(BaseHTTPRequestHandler):
                             forms_raw = []
                     _cls, label = render._status_label(sess, {sid} if active else set())
                     directory = (sess.get("location") or {}).get("directory") or ""
-                    updated = (sess.get("time") or {}).get("updated") or 0
+                    times = sess.get("time") or {}
+                    updated = times.get("updated") or 0
                     model = ""
                     if isinstance(sess.get("model"), dict):
                         model = sess["model"].get("id") or ""
@@ -749,6 +785,8 @@ class PocketHandler(BaseHTTPRequestHandler):
                             "tokens": usage["tokens"],
                             "tokens_text": usage["tokens_text"],
                             "usage_short": usage["usage_short"],
+                            "pinned": sid in _pinned_ids(self.server.store),
+                            "archived": bool(times.get("archived")),
                         },
                         "permissions": permissions,
                         "forms": _mobile_forms(forms_raw),
@@ -762,9 +800,47 @@ class PocketHandler(BaseHTTPRequestHandler):
                     commands = oc.list_commands(directory) if directory else []
                     self._json(200, {"commands": commands})
                     return
+                if action is None and method == "DELETE":
+                    oc.delete_session(sid)
+                    _set_pinned(self.server.store, sid, False)
+                    self._json(200, {"ok": True})
+                    return
                 if method == "POST":
                     data = self._read_json()
                     if data is None:
+                        return
+                    if action == "pin":
+                        _set_pinned(self.server.store, sid, True)
+                        self._json(200, {"ok": True, "pinned": True})
+                        return
+                    if action == "unpin":
+                        _set_pinned(self.server.store, sid, False)
+                        self._json(200, {"ok": True, "pinned": False})
+                        return
+                    if action == "archive":
+                        oc.update_session(sid, archived=True)
+                        self._json(200, {"ok": True, "archived": True})
+                        return
+                    if action == "restore":
+                        oc.update_session(sid, archived=False)
+                        self._json(200, {"ok": True, "archived": False})
+                        return
+                    if action == "rename":
+                        raw_title = data.get("title")
+                        if not isinstance(raw_title, str):
+                            self._json(400, {"error": "Некорректное название"})
+                            return
+                        title = " ".join(raw_title.split())[:200]
+                        if not title:
+                            self._json(400, {"error": "Пустое название"})
+                            return
+                        oc.update_session(sid, title=title)
+                        self._json(200, {"ok": True, "title": title})
+                        return
+                    if action == "delete":
+                        oc.delete_session(sid)
+                        _set_pinned(self.server.store, sid, False)
+                        self._json(200, {"ok": True})
                         return
                     if action == "send":
                         text = str(data.get("text") or "").strip()

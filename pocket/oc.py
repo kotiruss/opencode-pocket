@@ -115,9 +115,24 @@ class OpenCodeClient:
     def info(self) -> dict:
         return self._request("GET", "/api/info") or {}
 
-    def list_sessions(self, limit: int = 25, order: str = "desc", search: str | None = None) -> list[dict]:
-        resp = self._request("GET", "/api/session", query={"limit": limit, "order": order, "search": search})
+    def list_sessions(self, limit: int = 25, order: str = "desc", search: str | None = None,
+                      archived: bool | None = None) -> list[dict]:
+        archived_q = None if archived is None else ("true" if archived else "false")
+        resp = self._request(
+            "GET", "/api/session",
+            query={"limit": limit, "order": order, "search": search, "archived": archived_q},
+        )
         return list((resp or {}).get("data") or [])
+
+    def update_session(self, sid: str, *, title: str | None = None, archived: bool | None = None) -> None:
+        """Update mutable OpenCode session properties (title and/or archive state)."""
+        body: dict = {}
+        if title is not None:
+            body["title"] = title
+        if archived is not None:
+            body["archived"] = bool(archived)
+        if body:
+            self._request("PATCH", "/api/session/" + urllib.parse.quote(sid, safe=""), body=body)
 
     def active_ids(self) -> set[str]:
         resp = self._request("GET", "/api/session/active")

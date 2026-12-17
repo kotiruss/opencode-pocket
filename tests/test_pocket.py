@@ -125,11 +125,32 @@ class FakeOC:
             ],
         }
 
-    def list_sessions(self, limit=25, order="desc", search=None):
+    def list_sessions(self, limit=25, order="desc", search=None, archived=None):
         items = self.sessions
         if search:
             items = [s for s in items if search.lower() in (s.get("title") or "").lower()]
+        if archived is not None:
+            items = [s for s in items if bool((s.get("time") or {}).get("archived")) == bool(archived)]
         return list(items[:limit])
+
+    def update_session(self, sid, *, title=None, archived=None):
+        s = self._find(sid)
+        changes = {}
+        if title is not None:
+            s["title"] = title
+            changes["title"] = title
+        if archived is not None:
+            if archived:
+                s["time"]["archived"] = 1797509000000
+            else:
+                s["time"].pop("archived", None)
+            changes["archived"] = archived
+        self.calls.append(("update_session", sid, changes))
+
+    def delete_session(self, sid):
+        s = self._find(sid)
+        self.calls.append(("delete_session", sid))
+        self.sessions.remove(s)
 
     def active_ids(self):
         return set(self.active)
@@ -911,6 +932,132 @@ class WebTests(unittest.TestCase):
             self.assertEqual(st, 502)
             self.assertEqual(data["error"], "нет связи с GitHub")
 
+    def test_mobile_session_management(self):
+        token, _ = self.server.auth.create_pair_token("apk-manage")
+        st, data = self.api("POST", "/api/m/pair", body={"code": token, "name": "apk-manage"})
+        self.assertEqual(st, 200, data)
+        api_token = data["token"]
+
+        managed = {
+            "id": "ses_manage1",
+            "title": "Управляемая сессия",
+            "location": {"directory": "D:\\projects\\opencode-pocket"},
+            "time": {"created": 1797506000000, "updated": 1797506000000},
+            "model": {"id": "m"},
+            "agent": "build",
+        }
+        self.oc.sessions.append(managed)
+        try:
+            # unauthenticated access is rejected
+            st, data = self.api("POST", "/api/m/session/ses_manage1/pin", body={})
+            self.assertEqual(st, 401)
+
+            # fresh session: not pinned, not archived, listed in active view
+            st, data = self.api("GET", "/api/m/sessions", token=api_token)
+            self.assertEqual(st, 200, data)
+            self.assertFalse(data["archive"])
+            row = [s for s in data["sessions"] if s["id"] == "ses_manage1"][0]
+            self.assertFalse(row["pinned"])
+            self.assertFalse(row["archived"])
+
+            # pin moves it to the top of the active list and persists in the store
+            st, data = self.api("POST", "/api/m/session/ses_manage1/pin", token=api_token, body={})
+            self.assertEqual(st, 200, data)
+            self.assertTrue(data["pinned"])
+            st, data = self.api("GET", "/api/m/sessions", token=api_token)
+            self.assertEqual(st, 200)
+            self.assertEqual(data["sessions"][0]["id"], "ses_manage1")
+            self.assertTrue(data["sessions"][0]["pinned"])
+            self.assertEqual(data["pinned"], 1)
+            st, detail = self.api("GET", "/api/m/session/ses_manage1", token=api_token)
+            self.assertTrue(detail["session"]["pinned"])
+            fresh = Store(self.store.path)
+            self.assertIn("ses_manage1", fresh.data["session_pins"])
+
+            # unpin restores normal order
+            st, data = self.api("POST", "/api/m/session/ses_manage1/unpin", token=api_token, body={})
+            self.assertEqual(st, 200, data)
+            self.assertFalse(data["pinned"])
+            st, data = self.api("GET", "/api/m/sessions", token=api_token)
+            self.assertNotEqual(data["sessions"][0]["id"], "ses_manage1")
+            self.assertFalse([s for s in data["sessions"] if s["id"] == "ses_manage1"][0]["pinned"])
+
+            # rename trims whitespace, rejects empty titles
+            st, data = self.api("POST", "/api/m/session/ses_manage1/rename", token=api_token,
+                                body={"title": "  Новое   имя  "})
+            self.assertEqual(st, 200, data)
+            self.assertEqual(data["title"], "Новое имя")
+            self.assertIn(("update_session", "ses_manage1", {"title": "Новое имя"}), self.oc.calls)
+            st, data = self.api("GET", "/api/m/session/ses_manage1", token=api_token)
+            self.assertEqual(data["session"]["title"], "Новое имя")
+            for bad in ({"title": ""}, {"title": "   "}, {}, {"title": ["x"]}):
+                st, data = self.api("POST", "/api/m/session/ses_manage1/rename", token=api_token, body=bad)
+                self.assertEqual(st, 400, (bad, data))
+            st, data = self.api("POST", "/api/m/session/ses_manage1/rename", token=api_token,
+                                body={"title": "я" * 250})
+            self.assertEqual(st, 200, data)
+            self.assertEqual(len(data["title"]), 200)
+
+            # archive hides it from the active view and shows it in the archive view
+            st, data = self.api("POST", "/api/m/session/ses_manage1/archive", token=api_token, body={})
+            self.assertEqual(st, 200, data)
+            self.assertTrue(data["archived"])
+            self.assertIn(("update_session", "ses_manage1", {"archived": True}), self.oc.calls)
+            st, data = self.api("GET", "/api/m/sessions", token=api_token)
+            self.assertNotIn("ses_manage1", [s["id"] for s in data["sessions"]])
+            st, data = self.api("GET", "/api/m/sessions?archived=1", token=api_token)
+            self.assertEqual(st, 200)
+            self.assertTrue(data["archive"])
+            self.assertEqual([s["id"] for s in data["sessions"]], ["ses_manage1"])
+            self.assertTrue(data["sessions"][0]["archived"])
+            st, detail = self.api("GET", "/api/m/session/ses_manage1", token=api_token)
+            self.assertTrue(detail["session"]["archived"])
+
+            # restore brings it back to the active view
+            st, data = self.api("POST", "/api/m/session/ses_manage1/restore", token=api_token, body={})
+            self.assertEqual(st, 200, data)
+            self.assertFalse(data["archived"])
+            self.assertIn(("update_session", "ses_manage1", {"archived": False}), self.oc.calls)
+            st, data = self.api("GET", "/api/m/sessions", token=api_token)
+            self.assertIn("ses_manage1", [s["id"] for s in data["sessions"]])
+            st, data = self.api("GET", "/api/m/sessions?archived=1", token=api_token)
+            self.assertEqual(data["sessions"], [])
+
+            # delete via POST /delete removes session and its pin
+            self.api("POST", "/api/m/session/ses_manage1/pin", token=api_token, body={})
+            st, data = self.api("POST", "/api/m/session/ses_manage1/delete", token=api_token, body={})
+            self.assertEqual(st, 200, data)
+            self.assertIn(("delete_session", "ses_manage1"), self.oc.calls)
+            self.assertNotIn("ses_manage1", self.store.data["session_pins"])
+            st, data = self.api("GET", "/api/m/session/ses_manage1", token=api_token)
+            self.assertEqual(st, 404)
+
+            # delete via HTTP DELETE, including clearing the pin
+            self.oc.sessions.append({
+                "id": "ses_manage1",
+                "title": "Удаляемая сессия",
+                "location": {"directory": "D:\\projects\\opencode-pocket"},
+                "time": {"created": 1797506000000, "updated": 1797506000000},
+            })
+            st, data = self.api("POST", "/api/m/session/ses_manage1/pin", token=api_token, body={})
+            self.assertEqual(st, 200)
+            st, data = self.api("DELETE", "/api/m/session/ses_manage1", token=api_token)
+            self.assertEqual(st, 200, data)
+            self.assertIn(("delete_session", "ses_manage1"), self.oc.calls)
+            self.assertNotIn("ses_manage1", self.store.data["session_pins"])
+            st, data = self.api("POST", "/api/m/session/ses_manage1/delete", token=api_token, body={})
+            self.assertEqual(st, 404)
+            st, data = self.api("DELETE", "/api/m/session/ses_missing", token=api_token)
+            self.assertEqual(st, 404)
+            st, data = self.api("POST", "/api/m/session/bad.id/rename", token=api_token, body={"title": "x"})
+            self.assertEqual(st, 404)
+        finally:
+            self.oc.sessions[:] = [s for s in self.oc.sessions if s["id"] != "ses_manage1"]
+            with self.store._lock:
+                self.store.refresh()
+                self.store.data.get("session_pins", {}).pop("ses_manage1", None)
+                self.store.save()
+
     def test_mobile_password_login_and_lockout(self):
         ip_a = {"CF-Connecting-IP": "198.51.100.20"}
         ip_b = {"CF-Connecting-IP": "198.51.100.21"}
@@ -1067,6 +1214,36 @@ class OpenCodeClientTests(unittest.TestCase):
             client.reply_form("ses/1", "form/1", {})
         req.assert_called_once_with("POST", "/api/session/ses%2F1/form/form%2F1/reply",
                                     body={"answer": {}})
+
+    def test_session_management_requests(self):
+        client = OpenCodeClient("http://127.0.0.1:28894", timeout=0.01)
+        with mock.patch.object(client, "_request", return_value={"data": [{"id": "ses_1"}]}) as req:
+            sessions = client.list_sessions(limit=30, archived=True)
+        req.assert_called_once_with("GET", "/api/session",
+                                    query={"limit": 30, "order": "desc", "search": None, "archived": "true"})
+        self.assertEqual(sessions, [{"id": "ses_1"}])
+
+        with mock.patch.object(client, "_request", return_value={"data": []}) as req:
+            client.list_sessions(archived=False)
+        req.assert_called_once_with("GET", "/api/session",
+                                    query={"limit": 25, "order": "desc", "search": None, "archived": "false"})
+
+        with mock.patch.object(client, "_request", return_value=None) as req:
+            client.update_session("ses_1", title="Новое имя", archived=True)
+        req.assert_called_once_with("PATCH", "/api/session/ses_1",
+                                    body={"title": "Новое имя", "archived": True})
+
+        with mock.patch.object(client, "_request", return_value=None) as req:
+            client.update_session("ses/1", archived=False)
+        req.assert_called_once_with("PATCH", "/api/session/ses%2F1", body={"archived": False})
+
+        with mock.patch.object(client, "_request", return_value=None) as req:
+            client.update_session("ses_1")
+        req.assert_not_called()
+
+        with mock.patch.object(client, "_request", return_value=None) as req:
+            client.delete_session("ses_1")
+        req.assert_called_once_with("DELETE", "/api/session/ses_1")
 
     def test_timeout_error_is_friendly(self):
         client = OpenCodeClient("http://127.0.0.1:1", timeout=0.01)
