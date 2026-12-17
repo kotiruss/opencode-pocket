@@ -1,6 +1,8 @@
 package com.opencode.pocket;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -25,6 +27,10 @@ final class ApiClient {
     /** GET-запросы повторяем при обрыве/таймауте: мобильная сеть и туннель бывают нестабильны. */
     private static final int GET_ATTEMPTS = 3;
     private static final long RETRY_DELAY_MS = 900;
+
+    interface DownloadProgress {
+        void onProgress(long read, long total);
+    }
 
     private ApiClient() {}
 
@@ -68,33 +74,38 @@ final class ApiClient {
         return e.status == 0 || e.status == 502 || e.status == 503 || e.status == 504;
     }
 
+    private static HttpURLConnection openConnection(String method, String baseUrl, String token, String path, String accept) throws IOException {
+        URL url = new URL(baseUrl + path);
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setRequestMethod(method);
+        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+        conn.setReadTimeout(READ_TIMEOUT_MS);
+        conn.setUseCaches(false);
+        // Не переиспользуем «залипшее» keep-alive соединение через мобильную сеть/Cloudflare.
+        conn.setRequestProperty("Connection", "close");
+        conn.setRequestProperty("Accept", accept);
+        conn.setRequestProperty("User-Agent", "OpenCodePocket-Android/1.2");
+        if (token != null && token.length() > 0) {
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+        }
+        if (conn instanceof HttpsURLConnection) {
+            HttpsURLConnection https = (HttpsURLConnection) conn;
+            try {
+                SSLSocketFactory base = https.getSSLSocketFactory();
+                if (base == null) {
+                    base = (SSLSocketFactory) HttpsURLConnection.getDefaultSSLSocketFactory();
+                }
+                https.setSSLSocketFactory(new Tls12SocketFactory(base));
+            } catch (Throwable ignored) {
+            }
+        }
+        return conn;
+    }
+
     private static JSONObject requestOnce(String method, String baseUrl, String token, String path, JSONObject body) throws ApiException {
         HttpURLConnection conn = null;
         try {
-            URL url = new URL(baseUrl + path);
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod(method);
-            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(READ_TIMEOUT_MS);
-            conn.setUseCaches(false);
-            // Не переиспользуем «залипшее» keep-alive соединение через мобильную сеть/Cloudflare.
-            conn.setRequestProperty("Connection", "close");
-            conn.setRequestProperty("Accept", "application/json");
-            conn.setRequestProperty("User-Agent", "OpenCodePocket-Android/1.1");
-            if (token != null && token.length() > 0) {
-                conn.setRequestProperty("Authorization", "Bearer " + token);
-            }
-            if (conn instanceof HttpsURLConnection) {
-                HttpsURLConnection https = (HttpsURLConnection) conn;
-                try {
-                    SSLSocketFactory base = https.getSSLSocketFactory();
-                    if (base == null) {
-                        base = (SSLSocketFactory) HttpsURLConnection.getDefaultSSLSocketFactory();
-                    }
-                    https.setSSLSocketFactory(new Tls12SocketFactory(base));
-                } catch (Throwable ignored) {
-                }
-            }
+            conn = openConnection(method, baseUrl, token, path, "application/json");
             if (body != null) {
                 byte[] payload = body.toString().getBytes(UTF8);
                 conn.setDoOutput(true);
@@ -146,6 +157,105 @@ final class ApiClient {
             throw new ApiException(0, "Ошибка запроса: " + e.getClass().getSimpleName()
                     + (e.getMessage() == null ? "" : " (" + e.getMessage() + ")"));
         } finally {
+            if (conn != null) {
+                try {
+                    conn.disconnect();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    /** Downloads a binary response (the update APK) to a local file. */
+    static void download(String baseUrl, String token, String path, File dest, DownloadProgress progress) throws ApiException {
+        ApiException last = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                downloadOnce(baseUrl, token, path, dest, progress);
+                return;
+            } catch (ApiException e) {
+                last = e;
+                if (attempt >= 1 || !isRetryable("GET", e)) {
+                    throw e;
+                }
+                try {
+                    Thread.sleep(RETRY_DELAY_MS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+            }
+        }
+        throw last;
+    }
+
+    private static void downloadOnce(String baseUrl, String token, String path, File dest, DownloadProgress progress) throws ApiException {
+        HttpURLConnection conn = null;
+        FileOutputStream out = null;
+        try {
+            conn = openConnection("GET", baseUrl, token, path, "application/vnd.android.package-archive");
+            int status = conn.getResponseCode();
+            if (status < 200 || status >= 300) {
+                String text = readAll(conn.getErrorStream());
+                String message = "HTTP " + status;
+                try {
+                    JSONObject json = new JSONObject(text);
+                    if (json.optString("error", "").length() > 0) {
+                        message = json.optString("error");
+                    }
+                } catch (Throwable ignored) {
+                }
+                throw new ApiException(status, message);
+            }
+            long total = conn.getContentLengthLong();
+            InputStream in = conn.getInputStream();
+            out = new FileOutputStream(dest);
+            byte[] buf = new byte[8192];
+            long read = 0;
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                out.write(buf, 0, n);
+                read += n;
+                if (progress != null) {
+                    try {
+                        progress.onProgress(read, total);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            out.flush();
+            try {
+                in.close();
+            } catch (Throwable ignored) {
+            }
+            if (progress != null) {
+                try {
+                    progress.onProgress(read, total > 0 ? total : read);
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (ApiException e) {
+            throw e;
+        } catch (UnknownHostException e) {
+            throw new ApiException(0, "Сервер не найден (нет DNS или интернета): " + friendlyHost(baseUrl));
+        } catch (SocketTimeoutException e) {
+            throw new ApiException(0, "Сервер не ответил вовремя. Проверьте, что ПК включён и туннель запущен.");
+        } catch (SSLException e) {
+            throw new ApiException(0, "Ошибка защищённого соединения (TLS): " + e.getClass().getSimpleName()
+                    + ". Возможно, Android слишком старый для этого шифрования.");
+        } catch (IOException e) {
+            throw new ApiException(0, "Нет связи с сервером: " + e.getClass().getSimpleName()
+                    + (e.getMessage() == null ? "" : " (" + e.getMessage() + ")"));
+        } catch (Throwable e) {
+            throw new ApiException(0, "Ошибка загрузки: " + e.getClass().getSimpleName()
+                    + (e.getMessage() == null ? "" : " (" + e.getMessage() + ")"));
+        } finally {
+            if (out != null) {
+                try {
+                    out.close();
+                } catch (Throwable ignored) {
+                }
+            }
             if (conn != null) {
                 try {
                     conn.disconnect();

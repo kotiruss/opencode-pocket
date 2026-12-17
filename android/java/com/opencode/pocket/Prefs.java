@@ -9,6 +9,8 @@ final class Prefs {
     private static final String KEY_BASE_URL = "base_url";
     private static final String KEY_TOKEN = "token";
     private static final String KEY_DARK = "dark_theme";
+    private static final String KEY_PENDING_APK = "pending_apk";
+    private static final String KEY_LAST_UPDATE_CHECK = "last_update_check";
 
     private Prefs() {}
 
@@ -38,6 +40,22 @@ final class Prefs {
 
     static void setDark(Context ctx, boolean dark) {
         sp(ctx).edit().putBoolean(KEY_DARK, dark).commit();
+    }
+
+    static String getPendingApk(Context ctx) {
+        return sp(ctx).getString(KEY_PENDING_APK, "");
+    }
+
+    static void setPendingApk(Context ctx, String path) {
+        sp(ctx).edit().putString(KEY_PENDING_APK, path == null ? "" : path).commit();
+    }
+
+    static long getLastUpdateCheck(Context ctx) {
+        return sp(ctx).getLong(KEY_LAST_UPDATE_CHECK, 0L);
+    }
+
+    static void setLastUpdateCheck(Context ctx, long millis) {
+        sp(ctx).edit().putLong(KEY_LAST_UPDATE_CHECK, millis).commit();
     }
 
     static String deviceName() {

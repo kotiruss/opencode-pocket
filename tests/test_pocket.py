@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import http.client
 import io
 import json
@@ -7,11 +8,12 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.parse
 from pathlib import Path
 from unittest import mock
 
-from pocket import autostart, ngrok, plugin, render, tunnel, tui
+from pocket import autostart, ngrok, plugin, render, tunnel, tui, updater
 from pocket.auth import Auth, hash_password, verify_password, generate_password, parse_cookie
 from pocket.oc import OCError, OpenCodeClient
 from pocket.store import Store
@@ -382,6 +384,87 @@ class RenderTests(unittest.TestCase):
         live, _ = render.render_session(sess, [], True, [], "ses_active", "c", live=True)
         self.assertIn('http-equiv="refresh"', live)
         self.assertIn("/s/ses_active?live=1", live)
+
+
+class UpdaterTests(unittest.TestCase):
+    def setUp(self):
+        updater.clear_cache()
+
+    def tearDown(self):
+        updater.clear_cache()
+
+    def test_version_key_and_parse_release(self):
+        self.assertGreater(updater.version_key("0.3.10"), updater.version_key("0.3.9"))
+        self.assertEqual(updater.version_key("v0.5.2"), (0, 5, 2))
+        payload = {
+            "tag_name": "v0.5.2",
+            "html_url": "https://github.com/kotiruss/opencode-pocket/releases/tag/v0.5.2",
+            "assets": [
+                {"name": "notes.txt", "browser_download_url": "https://github.com/x/notes.txt", "size": 10},
+                {"name": "opencode-pocket-0.3.9.apk", "browser_download_url": "https://github.com/x/0.3.9.apk", "size": 100},
+                {
+                    "name": "opencode-pocket-0.3.10.apk",
+                    "browser_download_url": "https://github.com/x/0.3.10.apk",
+                    "size": 200,
+                    "digest": "sha256:" + "ab" * 32,
+                },
+            ],
+        }
+        rel = updater.parse_release(payload)
+        self.assertEqual(rel["version"], "0.3.10")
+        self.assertEqual(rel["asset_name"], "opencode-pocket-0.3.10.apk")
+        self.assertEqual(rel["size"], 200)
+        self.assertEqual(rel["sha256"], "ab" * 32)
+        self.assertEqual(rel["tag"], "v0.5.2")
+        with self.assertRaises(updater.UpdateError):
+            updater.parse_release({"tag_name": "v0.5.2", "assets": []})
+
+    def test_fetch_latest_release_is_cached_and_reports_github_errors(self):
+        payload = {
+            "tag_name": "v0.5.2",
+            "assets": [{
+                "name": "opencode-pocket-0.3.2.apk",
+                "browser_download_url": "https://github.com/x/a.apk",
+                "size": 1,
+            }],
+        }
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = json.dumps(payload).encode("utf-8")
+        with mock.patch.object(updater.urllib.request, "urlopen", return_value=response) as urlopen:
+            first = updater.fetch_latest_release()
+            second = updater.fetch_latest_release()
+        self.assertEqual(first, second)
+        self.assertEqual(urlopen.call_count, 1)
+        req = urlopen.call_args[0][0]
+        self.assertTrue(req.full_url.startswith(
+            "https://api.github.com/repos/kotiruss/opencode-pocket/releases/latest"))
+        self.assertIn("OpenCodePocket/", req.get_header("User-agent"))
+        updater.clear_cache()
+        err = urllib.error.HTTPError(updater.LATEST_RELEASE_URL, 403, "rate limited", {}, None)
+        with mock.patch.object(updater.urllib.request, "urlopen", side_effect=err):
+            with self.assertRaises(updater.UpdateError) as ctx:
+                updater.fetch_latest_release()
+        self.assertIn("ограничил", str(ctx.exception))
+
+    def test_download_apk_verifies_hash_size_and_url(self):
+        body = b"PK\x03\x04" + b"x" * 100
+        digest = hashlib.sha256(body).hexdigest()
+        release = {
+            "asset_url": "https://github.com/kotiruss/opencode-pocket/releases/download/v0.5.2/opencode-pocket-0.3.2.apk",
+            "size": len(body),
+            "sha256": digest,
+        }
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = body
+        with mock.patch.object(updater.urllib.request, "urlopen", return_value=response):
+            self.assertEqual(updater.download_apk(release), body)
+        with mock.patch.object(updater.urllib.request, "urlopen", return_value=response):
+            with self.assertRaises(updater.UpdateError):
+                updater.download_apk(dict(release, sha256="00" * 32))
+        with self.assertRaises(updater.UpdateError):
+            updater.download_apk(dict(release, asset_url="https://evil.example.com/opencode-pocket-0.3.2.apk"))
 
 
 class WebTests(unittest.TestCase):
@@ -776,6 +859,57 @@ class WebTests(unittest.TestCase):
         Auth(other).revoke_all()
         st, data = self.api("GET", "/api/m/sessions", token=api_token)
         self.assertEqual(st, 401)
+
+    def test_mobile_app_update(self):
+        token, _ = self.server.auth.create_pair_token("apk-update")
+        st, data = self.api("POST", "/api/m/pair", body={"code": token, "name": "apk-update"})
+        self.assertEqual(st, 200, data)
+        api_token = data["token"]
+
+        st, data = self.api("GET", "/api/m/app/update")
+        self.assertEqual(st, 401)
+
+        release = {
+            "version": "0.3.2",
+            "asset_name": "opencode-pocket-0.3.2.apk",
+            "asset_url": "https://github.com/kotiruss/opencode-pocket/releases/download/v0.5.2/opencode-pocket-0.3.2.apk",
+            "size": 4,
+            "sha256": "00" * 32,
+            "tag": "v0.5.2",
+            "page_url": "https://github.com/kotiruss/opencode-pocket/releases/tag/v0.5.2",
+        }
+        with mock.patch.object(updater, "fetch_latest_release", return_value=release), \
+                mock.patch.object(updater, "download_apk", return_value=b"APK!"):
+            st, data = self.api("GET", "/api/m/app/update", token=api_token)
+            self.assertEqual(st, 200, data)
+            self.assertEqual(data["latest_version"], "0.3.2")
+            self.assertEqual(data["latest_tag"], "v0.5.2")
+            self.assertEqual(data["asset_name"], "opencode-pocket-0.3.2.apk")
+            self.assertEqual(data["size"], 4)
+            self.assertEqual(data["sha256"], "00" * 32)
+            self.assertEqual(data["download"], "/api/m/app/download")
+            self.assertIn("server_version", data)
+
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+            conn.request("GET", "/api/m/app/download", headers={"Authorization": "Bearer " + api_token})
+            resp = conn.getresponse()
+            raw = resp.read()
+            status = resp.status
+            content_type = resp.getheader("Content-Type")
+            disposition = resp.getheader("Content-Disposition")
+            conn.close()
+            self.assertEqual(status, 200)
+            self.assertEqual(raw, b"APK!")
+            self.assertEqual(content_type, "application/vnd.android.package-archive")
+            self.assertIn("opencode-pocket-0.3.2.apk", disposition)
+
+        with mock.patch.object(updater, "fetch_latest_release", side_effect=updater.UpdateError("нет связи с GitHub")):
+            st, data = self.api("GET", "/api/m/app/update", token=api_token)
+            self.assertEqual(st, 502)
+            self.assertEqual(data["error"], "нет связи с GitHub")
+            st, data = self.api("GET", "/api/m/app/download", token=api_token)
+            self.assertEqual(st, 502)
+            self.assertEqual(data["error"], "нет связи с GitHub")
 
     def test_mobile_password_login_and_lockout(self):
         ip_a = {"CF-Connecting-IP": "198.51.100.20"}

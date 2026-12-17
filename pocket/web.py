@@ -11,7 +11,7 @@ import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import __version__, config, render
+from . import __version__, config, render, updater
 from .auth import Auth, cookie_name, parse_cookie
 from .oc import ALLOWED_DECISIONS, OCError, OpenCodeClient
 from .store import Store
@@ -186,7 +186,8 @@ class PocketHandler(BaseHTTPRequestHandler):
         return self._cookie_header("", 0)
 
     def _send(self, status: int, body: bytes = b"", *, content_type: str = "text/html; charset=utf-8",
-              cookies: list[str] | None = None, location: str | None = None) -> None:
+              cookies: list[str] | None = None, location: str | None = None,
+              extra_headers: dict[str, str] | None = None) -> None:
         self.send_response(status)
         if location is not None:
             self.send_header("Location", location)
@@ -202,6 +203,8 @@ class PocketHandler(BaseHTTPRequestHandler):
             "Content-Security-Policy",
             "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
         )
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
         for cookie in cookies or []:
             self.send_header("Set-Cookie", cookie)
         self.end_headers()
@@ -584,6 +587,38 @@ class PocketHandler(BaseHTTPRequestHandler):
                     "sid": session["sid"], "name": session.get("name") or "",
                     "expires": session.get("expires") or 0,
                 })
+                return
+
+            if path == "/api/m/app/update" and method == "GET":
+                try:
+                    rel = updater.fetch_latest_release()
+                except updater.UpdateError as exc:
+                    self._json(502, {"error": str(exc)})
+                    return
+                self._json(200, {
+                    "latest_version": rel["version"],
+                    "latest_tag": rel["tag"],
+                    "asset_name": rel["asset_name"],
+                    "size": rel["size"],
+                    "sha256": rel["sha256"],
+                    "page_url": rel["page_url"],
+                    "download": "/api/m/app/download",
+                    "server_version": __version__,
+                })
+                return
+
+            if path == "/api/m/app/download" and method == "GET":
+                try:
+                    rel = updater.fetch_latest_release()
+                    data = updater.download_apk(rel)
+                except updater.UpdateError as exc:
+                    self._json(502, {"error": str(exc)})
+                    return
+                self._send(
+                    200, data,
+                    content_type="application/vnd.android.package-archive",
+                    extra_headers={"Content-Disposition": f'attachment; filename="{rel["asset_name"]}"'},
+                )
                 return
 
             if path == "/api/m/sessions" and method == "GET":

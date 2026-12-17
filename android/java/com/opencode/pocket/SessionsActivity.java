@@ -2,22 +2,26 @@ package com.opencode.pocket;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -34,15 +38,29 @@ public class SessionsActivity extends Activity {
     private Button newButton;
     private Button refreshButton;
     private Button themeButton;
+    private Button updateButton;
     private boolean resumed = false;
     private boolean loading = false;
     private boolean busyCreate = false;
     private boolean hasLoadedOnce = false;
     private boolean builtDark = false;
+    private boolean checkingUpdate = false;
+    private boolean downloadingUpdate = false;
+    private String promptedVersion = "";
+    private AlertDialog downloadDialog;
 
     private final Runnable autoRefresh = new Runnable() {
         public void run() {
             loadSessions(false);
+        }
+    };
+
+    private final Runnable autoUpdateCheck = new Runnable() {
+        public void run() {
+            if (!resumed || isFinishing() || isDestroyed()) {
+                return;
+            }
+            checkForUpdate(false);
         }
     };
 
@@ -138,8 +156,15 @@ public class SessionsActivity extends Activity {
         int pad = Ui.dp(this, 8);
         root.setPadding(pad, pad, pad, pad);
 
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
         TextView heading = Ui.text(this, "Сессии OpenCode", 19, Ui.COLOR_TEXT, true);
-        root.addView(heading, Ui.matchWrap());
+        header.addView(heading, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        updateButton = Ui.button(this, "Обновить APK");
+        updateButton.setTextSize(11);
+        header.addView(updateButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(header, Ui.matchWrap());
 
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
@@ -201,6 +226,11 @@ public class SessionsActivity extends Activity {
                 confirmLogout();
             }
         });
+        updateButton.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                checkForUpdate(true);
+            }
+        });
 
         setContentView(root);
     }
@@ -214,7 +244,9 @@ public class SessionsActivity extends Activity {
             return;
         }
         resumed = true;
+        handlePendingInstall();
         loadSessions(items.isEmpty());
+        maybeAutoCheckUpdate();
     }
 
     @Override
@@ -222,12 +254,20 @@ public class SessionsActivity extends Activity {
         super.onPause();
         resumed = false;
         ui.removeCallbacks(autoRefresh);
+        ui.removeCallbacks(autoUpdateCheck);
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
         ui.removeCallbacksAndMessages(null);
+        if (downloadDialog != null) {
+            try {
+                downloadDialog.dismiss();
+            } catch (Throwable ignored) {
+            }
+            downloadDialog = null;
+        }
         io.shutdownNow();
     }
 
@@ -496,5 +536,307 @@ public class SessionsActivity extends Activity {
                 }
             }
         });
+    }
+
+    // -------------------------------------------------------- in-app APK update
+    private void maybeAutoCheckUpdate() {
+        long now = System.currentTimeMillis();
+        long last = Prefs.getLastUpdateCheck(this);
+        if (last > 0 && now >= last && now - last < UpdateManager.AUTO_CHECK_INTERVAL_MS) {
+            return;
+        }
+        ui.removeCallbacks(autoUpdateCheck);
+        ui.postDelayed(autoUpdateCheck, 1200);
+    }
+
+    private static String updateErrorMessage(ApiException e) {
+        if (e != null && e.status == 404) {
+            return "сервер Pocket не поддерживает обновление (нужен Pocket 0.5.2 или новее).";
+        }
+        return e == null || e.getMessage() == null ? "неизвестная ошибка" : e.getMessage();
+    }
+
+    private void checkForUpdate(final boolean manual) {
+        if (checkingUpdate) {
+            if (manual) {
+                Toast.makeText(this, "Проверка обновлений уже идёт…", Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
+        if (downloadingUpdate) {
+            if (manual) {
+                Toast.makeText(this, "Обновление уже скачивается…", Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
+        checkingUpdate = true;
+        if (manual) {
+            updateButton.setEnabled(false);
+            updateButton.setText("Проверка…");
+            statusView.setTextColor(Ui.COLOR_MUTED);
+            statusView.setText("Проверка обновлений…");
+        }
+        final Context app = getApplicationContext();
+        final String base = Prefs.getBaseUrl(app);
+        final String token = Prefs.getToken(app);
+        io.execute(new Runnable() {
+            public void run() {
+                try {
+                    final JSONObject res = ApiClient.get(base, token, UpdateManager.CHECK_PATH);
+                    final UpdateManager.Info info = UpdateManager.parseInfo(res);
+                    Prefs.setLastUpdateCheck(app, System.currentTimeMillis());
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            if (isFinishing() || isDestroyed()) {
+                                return;
+                            }
+                            checkingUpdate = false;
+                            if (manual) {
+                                updateButton.setEnabled(true);
+                                updateButton.setText("Обновить APK");
+                            }
+                            if (UpdateManager.isNewer(SessionsActivity.this, info)) {
+                                if (manual || !info.version.equals(promptedVersion)) {
+                                    promptedVersion = info.version;
+                                    showUpdateDialog(info);
+                                }
+                            } else if (manual) {
+                                String current = UpdateManager.installedVersionName(SessionsActivity.this);
+                                statusView.setTextColor(Ui.COLOR_MUTED);
+                                statusView.setText("Установлена последняя версия: " + current);
+                                Toast.makeText(SessionsActivity.this, "Установлена последняя версия: " + current, Toast.LENGTH_SHORT).show();
+                            }
+                        }
+                    });
+                } catch (final ApiException e) {
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            if (isFinishing() || isDestroyed()) {
+                                return;
+                            }
+                            checkingUpdate = false;
+                            if (!manual) {
+                                return;
+                            }
+                            updateButton.setEnabled(true);
+                            updateButton.setText("Обновить APK");
+                            if (e.status == 401) {
+                                handleUnauthorized();
+                                return;
+                            }
+                            String message = updateErrorMessage(e);
+                            statusView.setTextColor(Ui.COLOR_ERR);
+                            statusView.setText("Не удалось проверить обновления: " + message);
+                            Toast.makeText(SessionsActivity.this, "Не удалось проверить обновления: " + message, Toast.LENGTH_LONG).show();
+                        }
+                    });
+                } catch (final Throwable e) {
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            if (isFinishing() || isDestroyed()) {
+                                return;
+                            }
+                            checkingUpdate = false;
+                            if (!manual) {
+                                return;
+                            }
+                            updateButton.setEnabled(true);
+                            updateButton.setText("Обновить APK");
+                            String message = "ошибка " + e.getClass().getSimpleName();
+                            statusView.setTextColor(Ui.COLOR_ERR);
+                            statusView.setText("Не удалось проверить обновления: " + message);
+                            Toast.makeText(SessionsActivity.this, "Не удалось проверить обновления: " + message, Toast.LENGTH_LONG).show();
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    private void showUpdateDialog(final UpdateManager.Info info) {
+        String current = UpdateManager.installedVersionName(this);
+        String message = "Доступна версия " + info.version + " (у вас " + current + ").\n\n"
+                + "APK будет скачан через сервер Pocket из GitHub Releases и проверен. "
+                + "Вход и данные приложения сохранятся.";
+        Ui.dialogBuilder(this)
+                .setTitle("Обновление приложения")
+                .setMessage(message)
+                .setPositiveButton("Обновить", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface dialog, int which) {
+                        startUpdate(info);
+                    }
+                })
+                .setNegativeButton("Позже", null)
+                .show();
+    }
+
+    private void startUpdate(final UpdateManager.Info info) {
+        if (downloadingUpdate) {
+            return;
+        }
+        downloadingUpdate = true;
+        updateButton.setEnabled(false);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int side = Ui.dp(this, 20);
+        box.setPadding(side, Ui.dp(this, 8), side, 0);
+        final TextView message = Ui.text(this, "Скачивание обновления " + info.version + "…", 14, Ui.COLOR_TEXT, false);
+        box.addView(message, Ui.matchWrap());
+        final ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(100);
+        bar.setIndeterminate(true);
+        LinearLayout.LayoutParams barLp = Ui.matchWrap();
+        Ui.setMargins(barLp, 0, Ui.dp(this, 8), 0, 0);
+        box.addView(bar, barLp);
+        final AlertDialog dialog = Ui.dialogBuilder(this)
+                .setTitle("Обновление приложения")
+                .setView(box)
+                .setCancelable(false)
+                .create();
+        downloadDialog = dialog;
+        dialog.show();
+        final Context app = getApplicationContext();
+        final String base = Prefs.getBaseUrl(app);
+        final String token = Prefs.getToken(app);
+        io.execute(new Runnable() {
+            public void run() {
+                try {
+                    final File apk = UpdateManager.download(app, base, token, info, new ApiClient.DownloadProgress() {
+                        public void onProgress(final long read, final long total) {
+                            runOnUiThread(new Runnable() {
+                                public void run() {
+                                    if (isFinishing() || isDestroyed() || !dialog.isShowing()) {
+                                        return;
+                                    }
+                                    if (total > 0) {
+                                        int pct = (int) Math.min(100L, read * 100L / total);
+                                        bar.setIndeterminate(false);
+                                        bar.setProgress(pct);
+                                        message.setText("Скачивание обновления " + info.version + "… " + pct + "%");
+                                    } else {
+                                        message.setText("Скачивание обновления " + info.version + "… " + (read / 1024) + " КБ");
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            downloadingUpdate = false;
+                            dismissDownloadDialog(dialog);
+                            if (isFinishing() || isDestroyed()) {
+                                return;
+                            }
+                            updateButton.setEnabled(true);
+                            installDownloaded(apk);
+                        }
+                    });
+                } catch (final ApiException e) {
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            downloadingUpdate = false;
+                            dismissDownloadDialog(dialog);
+                            if (isFinishing() || isDestroyed()) {
+                                return;
+                            }
+                            updateButton.setEnabled(true);
+                            if (e.status == 401) {
+                                handleUnauthorized();
+                                return;
+                            }
+                            showUpdateError("Не удалось скачать обновление: " + updateErrorMessage(e));
+                        }
+                    });
+                } catch (final Throwable e) {
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            downloadingUpdate = false;
+                            dismissDownloadDialog(dialog);
+                            if (isFinishing() || isDestroyed()) {
+                                return;
+                            }
+                            updateButton.setEnabled(true);
+                            String detail = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                            showUpdateError("Не удалось скачать обновление: " + detail);
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    private void dismissDownloadDialog(AlertDialog dialog) {
+        try {
+            if (dialog != null && dialog.isShowing()) {
+                dialog.dismiss();
+            }
+        } catch (Throwable ignored) {
+        }
+        if (downloadDialog == dialog) {
+            downloadDialog = null;
+        }
+    }
+
+    private void installDownloaded(File apk) {
+        if (!UpdateManager.canInstallPackages(this)) {
+            Prefs.setPendingApk(this, apk.getAbsolutePath());
+            Toast.makeText(this, "Разрешите установку приложений из этого приложения и вернитесь — обновление установится автоматически.", Toast.LENGTH_LONG).show();
+            UpdateManager.openInstallPermissionSettings(this);
+            return;
+        }
+        Prefs.setPendingApk(this, "");
+        try {
+            UpdateManager.startInstaller(this, apk);
+            statusView.setTextColor(Ui.COLOR_MUTED);
+            statusView.setText("Открыт установщик Android. Подтвердите обновление.");
+        } catch (Throwable e) {
+            String detail = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            showUpdateError("Не удалось открыть установщик: " + detail);
+        }
+    }
+
+    private void handlePendingInstall() {
+        String path = Prefs.getPendingApk(this);
+        if (path == null || path.length() == 0) {
+            return;
+        }
+        File apk = new File(path);
+        if (!apk.isFile()) {
+            Prefs.setPendingApk(this, "");
+            return;
+        }
+        if (!UpdateManager.canInstallPackages(this)) {
+            // Пользователь ещё не разрешил установку из приложения в настройках.
+            return;
+        }
+        Prefs.setPendingApk(this, "");
+        if (!UpdateManager.isNewerApk(this, apk)) {
+            apk.delete();
+            return;
+        }
+        try {
+            UpdateManager.startInstaller(this, apk);
+            statusView.setTextColor(Ui.COLOR_MUTED);
+            statusView.setText("Открыт установщик Android. Подтвердите обновление.");
+        } catch (Throwable e) {
+            String detail = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            showUpdateError("Не удалось открыть установщик: " + detail);
+        }
+    }
+
+    private void showUpdateError(String message) {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        statusView.setTextColor(Ui.COLOR_ERR);
+        statusView.setText(message);
+        try {
+            Ui.dialogBuilder(this)
+                    .setTitle("Обновление приложения")
+                    .setMessage(message)
+                    .setPositiveButton("OK", null)
+                    .show();
+        } catch (Throwable ignored) {
+        }
     }
 }
