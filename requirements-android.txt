@@ -1,0 +1,7 @@
+# Optional dependencies for the Android APK UI tests (tests/android).
+# The server/TUI and the unit tests only need the Python standard library.
+#   python -m venv .venv
+#   .venv\Scripts\python.exe -m pip install -r requirements-android.txt
+uiautomator2==3.14.0
+adbutils==2.12.0
+pytest==9.2.0

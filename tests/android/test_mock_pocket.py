@@ -1,0 +1,132 @@
+"""Self-tests for the mock Pocket server (no Android device required)."""
+
+import json
+import urllib.error
+import urllib.request
+
+import pytest
+
+from mock_pocket import TOKEN, MockPocket
+
+
+@pytest.fixture
+def server():
+    mock = MockPocket(host="127.0.0.1", port=0, password="test-pass").start()
+    try:
+        yield mock
+    finally:
+        mock.stop()
+
+
+def call(base, method, path, body=None, token=TOKEN):
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(base + path, data=data, method=method)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8"))
+
+
+def test_login_requires_password(server):
+    base = f"http://127.0.0.1:{server.port}"
+    status, body = call(base, "POST", "/api/m/login", {"password": "nope"}, token=None)
+    assert status == 401 and body["error"] == "Неверный пароль."
+    status, body = call(base, "POST", "/api/m/login", {"password": "test-pass", "name": "phone"}, token=None)
+    assert status == 200 and body["token"] == TOKEN
+    assert server.login_calls[-1]["password"] == "test-pass"
+
+
+def test_api_requires_token(server):
+    base = f"http://127.0.0.1:{server.port}"
+    status, _ = call(base, "GET", "/api/m/sessions", token=None)
+    assert status == 401
+    status, _ = call(base, "GET", "/api/m/sessions", token="wrong")
+    assert status == 401
+
+
+def test_sessions_pinned_first_and_archive_filter(server):
+    base = f"http://127.0.0.1:{server.port}"
+    status, body = call(base, "GET", "/api/m/sessions")
+    assert status == 200
+    ids = [s["id"] for s in body["sessions"]]
+    assert ids == ["ses_pinned", "ses_active", "ses_idle"]
+    assert body["active"] == 1 and body["pinned"] == 1 and body["archive"] is False
+    assert all(s["archived"] is False for s in body["sessions"])
+
+    status, body = call(base, "GET", "/api/m/sessions?archived=1")
+    assert status == 200
+    assert [s["id"] for s in body["sessions"]] == ["ses_archived", "ses_archived_two"]
+    assert body["archive"] is True
+
+
+def test_session_management_actions(server):
+    base = f"http://127.0.0.1:{server.port}"
+
+    status, body = call(base, "POST", "/api/m/session/ses_idle/pin", {})
+    assert status == 200 and body["pinned"] is True
+    _s, body = call(base, "GET", "/api/m/sessions")
+    assert [s["id"] for s in body["sessions"]] == ["ses_pinned", "ses_idle", "ses_active"]
+
+    status, body = call(base, "POST", "/api/m/session/ses_idle/unpin", {})
+    assert status == 200 and body["pinned"] is False
+
+    status, body = call(base, "POST", "/api/m/session/ses_idle/archive", {})
+    assert status == 200 and body["archived"] is True
+    _s, body = call(base, "GET", "/api/m/sessions")
+    assert "ses_idle" not in [s["id"] for s in body["sessions"]]
+    _s, arc = call(base, "GET", "/api/m/sessions?archived=1")
+    assert "ses_idle" in [s["id"] for s in arc["sessions"]]
+
+    status, body = call(base, "POST", "/api/m/session/ses_idle/restore", {})
+    assert status == 200 and body["archived"] is False
+
+    status, body = call(base, "POST", "/api/m/session/ses_idle/rename", {"title": "  Новое   имя  "})
+    assert status == 200 and body["title"] == "Новое имя"
+    status, body = call(base, "POST", "/api/m/session/ses_idle/rename", {"title": "   "})
+    assert status == 400 and body["error"] == "Пустое название"
+
+    status, body = call(base, "GET", "/api/m/session/ses_idle")
+    assert status == 200 and body["session"]["title"] == "Новое имя"
+    assert body["items"] and body["permissions"] == [] and body["forms"] == []
+    status, body = call(base, "GET", "/api/m/session/ses_idle/commands")
+    assert status == 200 and body["commands"]
+
+    status, body = call(base, "DELETE", "/api/m/session/ses_idle")
+    assert status == 200 and body["ok"] is True
+    status, _ = call(base, "GET", "/api/m/session/ses_idle")
+    assert status == 404
+    assert [a[0] for a in server.actions] == ["pin", "unpin", "archive", "restore", "rename", "delete"]
+
+
+def test_create_session_and_projects(server):
+    base = f"http://127.0.0.1:{server.port}"
+    status, body = call(base, "GET", "/api/m/projects")
+    assert status == 200 and "D:\\projects\\demo" in body["directories"]
+
+    status, body = call(base, "POST", "/api/m/sessions", {"directory": "D:\\projects\\demo"})
+    assert status == 200 and body["id"].startswith("ses_new")
+    created_id = body["id"]
+    status, body = call(base, "POST", "/api/m/sessions", {"directory": ""})
+    assert status == 400
+
+    detail = call(base, "GET", f"/api/m/session/{created_id}")[1]
+    assert detail["session"]["title"] == "Новая сессия"
+
+
+def test_update_check_reports_installed_version_by_default(server):
+    base = f"http://127.0.0.1:{server.port}"
+    status, body = call(base, "GET", "/api/m/app/update")
+    assert status == 200
+    assert body["latest_version"] == "0.3.3"
+    assert body["download"] == "/api/m/app/download"
+    status, _ = call(base, "GET", "/api/m/app/download")
+    assert status == 404
+
+    server.latest_version = "9.9.9"
+    status, body = call(base, "GET", "/api/m/app/update")
+    assert status == 200 and body["latest_version"] == "9.9.9"
