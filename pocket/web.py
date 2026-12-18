@@ -29,6 +29,8 @@ IMAGE_MIMES = ("image/jpeg", "image/png", "image/gif", "image/webp")
 PROMPT_MAX = 20_000
 MSG_LIMIT = 12
 SESSIONS_LIMIT = 30
+# Seconds of silence while reading one upload chunk body before answering 408.
+RAW_READ_TIMEOUT = 15.0
 
 _FORM_FIELD_KEYS = (
     "title", "description", "required", "hidden", "when", "format", "minLength", "maxLength",
@@ -476,7 +478,25 @@ class PocketHandler(BaseHTTPRequestHandler):
             self._log_api(f"json rejected: content-type={ctype!r} path={path}")
             self._json(415, {"error": "expected application/json"})
             return None
-        raw = self.rfile.read(length) if length else b"{}"
+        if length:
+            started = time.monotonic()
+            buf = bytearray()
+            try:
+                while len(buf) < length:
+                    part = self.rfile.read1(min(65536, length - len(buf)))
+                    if not part:
+                        break
+                    buf.extend(part)
+            except (TimeoutError, socket.timeout, OSError) as exc:
+                self._log_api(
+                    f"json read timeout: got={len(buf)}/{length} after={time.monotonic() - started:.1f}s "
+                    f"expect={(self.headers.get('Expect') or '').strip().lower()!r} path={path} error={exc}"
+                )
+                self._json(408, {"error": "read timeout"})
+                return None
+            raw = bytes(buf)
+        else:
+            raw = b"{}"
         if length and len(raw) != length:
             self._log_api(f"json short read: got={len(raw)} expected={length} path={path}")
         try:
@@ -504,7 +524,7 @@ class PocketHandler(BaseHTTPRequestHandler):
         return data
 
     def _read_raw(self, max_bytes: int) -> bytes | None:
-        """Reads a bounded binary body (one photo chunk) with a socket timeout."""
+        """Reads a bounded binary body (one photo chunk) with idle-timeout diagnostics."""
         path = urllib.parse.urlsplit(self.path or "").path
         try:
             length = int(self.headers.get("Content-Length") or -1)
@@ -520,21 +540,43 @@ class PocketHandler(BaseHTTPRequestHandler):
             self._log_api(f"raw rejected: content-type={ctype!r} path={path}")
             self._json(415, {"error": "expected application/octet-stream"})
             return None
+        expect = (self.headers.get("Expect") or "").strip().lower()
+        if expect == "100-continue":
+            # Pocket answers with HTTP/1.0, so BaseHTTPRequestHandler does not
+            # send the interim 100 itself; some clients wait for it before
+            # sending the body.
+            try:
+                self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+                self.wfile.flush()
+            except OSError:
+                return None
         try:
-            self.connection.settimeout(30.0)
+            self.connection.settimeout(RAW_READ_TIMEOUT)
         except OSError:
             pass
+        started = time.monotonic()
+        buf = bytearray()
         try:
-            raw = self.rfile.read(length)
+            while len(buf) < length:
+                part = self.rfile.read1(min(65536, length - len(buf)))
+                if not part:
+                    break
+                buf.extend(part)
         except (TimeoutError, socket.timeout, OSError) as exc:
-            self._log_api(f"raw read timeout: bytes_expected={length} path={path} error={exc}")
+            self._log_api(
+                f"raw read timeout: got={len(buf)}/{length} after={time.monotonic() - started:.1f}s "
+                f"expect={expect!r} te={self.headers.get('Transfer-Encoding')!r} path={path} error={exc}"
+            )
             self._json(408, {"error": "chunk read timeout"})
             return None
-        if len(raw) != length:
-            self._log_api(f"raw short read: got={len(raw)} expected={length} path={path}")
+        if len(buf) != length:
+            self._log_api(
+                f"raw short read: got={len(buf)} expected={length} "
+                f"after={time.monotonic() - started:.1f}s path={path}"
+            )
             self._json(400, {"error": "short chunk"})
             return None
-        return raw
+        return bytes(buf)
 
     def _session(self) -> dict | None:
         token = parse_cookie(self.headers.get("Cookie"), cookie_name())
@@ -889,24 +931,55 @@ class PocketHandler(BaseHTTPRequestHandler):
                     offset = int(param("offset"))
                 except (TypeError, ValueError):
                     offset = -1
-                if offset < 0:
-                    self._json(400, {"error": "Некорректное смещение загрузки."})
-                    return
-                raw = self._read_raw(uploads.MAX_UPLOAD_CHUNK_BYTES)
-                if raw is None:
-                    return
+                ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if ctype == "application/json":
+                    # Small JSON base64 fallback for networks where raw binary
+                    # request bodies never arrive (see uploads.py docstring).
+                    try:
+                        self.connection.settimeout(RAW_READ_TIMEOUT)
+                    except OSError:
+                        pass
+                    data_json = self._read_json(max_bytes=uploads.MAX_UPLOAD_CHUNK_BYTES * 2)
+                    if data_json is None:
+                        return
+                    if offset < 0:
+                        try:
+                            offset = int(data_json.get("offset"))
+                        except (TypeError, ValueError):
+                            offset = -1
+                    if offset < 0:
+                        self._json(400, {"error": "Некорректное смещение загрузки."})
+                        return
+                    b64 = data_json.get("data")
+                    if not isinstance(b64, str) or not b64.strip():
+                        self._json(400, {"error": "Пустой фрагмент изображения."})
+                        return
+                    try:
+                        raw = base64.b64decode("".join(b64.split()), validate=True)
+                    except (binascii.Error, ValueError):
+                        self._json(400, {"error": "Некорректные данные фрагмента."})
+                        return
+                    mode = "json"
+                else:
+                    if offset < 0:
+                        self._json(400, {"error": "Некорректное смещение загрузки."})
+                        return
+                    raw = self._read_raw(uploads.MAX_UPLOAD_CHUNK_BYTES)
+                    if raw is None:
+                        return
+                    mode = "raw"
                 try:
                     result = self.server.uploads.put_chunk(sid, upload_id, offset, raw)
                 except uploads.UploadError as exc:
                     self._log_api(
                         f"upload chunk rejected sid={sid} id={upload_id} offset={offset} "
-                        f"bytes={len(raw)} status={exc.status} error={exc.message!r}"
+                        f"bytes={len(raw)} mode={mode} status={exc.status} error={exc.message!r}"
                     )
                     self._json(exc.status, {"error": exc.message, **exc.extra})
                     return
                 self._log_api(
                     f"upload chunk sid={sid} id={upload_id} offset={offset} bytes={len(raw)} "
-                    f"received={result['received']}/{result['size']}"
+                    f"mode={mode} received={result['received']}/{result['size']}"
                 )
                 self._json(200, result)
                 return

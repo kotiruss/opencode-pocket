@@ -203,14 +203,32 @@ def installed_apk(adb_device, mock):
 @pytest.fixture(scope="session")
 def base_url(adb_device, mock):
     explicit = os.environ.get("ANDROID_BASE_URL")
+    reverse_port = None
     if explicit:
         url = explicit.rstrip("/")
+    elif adb_device.serial.startswith("emulator-") and os.environ.get("ANDROID_USE_REVERSE", "1") != "0":
+        # adb reverse tunnels guest 127.0.0.1:<port> to the host mock over the
+        # adb channel instead of the emulator's user-mode NAT (10.0.2.2),
+        # whose TCP path occasionally truncates responses on Windows hosts.
+        try:
+            adb_device.reverse(f"tcp:{mock.port}", f"tcp:{mock.port}")
+            reverse_port = mock.port
+            url = f"http://127.0.0.1:{mock.port}"
+            log.info("adb reverse tcp:%d -> host mock enabled", mock.port)
+        except Exception as exc:
+            log.warning("adb reverse failed (%s); falling back to 10.0.2.2", exc)
+            url = f"http://10.0.2.2:{mock.port}"
     elif adb_device.serial.startswith("emulator-"):
         url = f"http://10.0.2.2:{mock.port}"
     else:
         url = f"http://{_lan_ip()}:{mock.port}"
     log.info("base_url for the app = %s", url)
-    return url
+    yield url
+    if reverse_port is not None:
+        try:
+            adb_device.reverse_remove(f"tcp:{reverse_port}")
+        except Exception:
+            pass
 
 
 @pytest.fixture(scope="session")

@@ -33,7 +33,8 @@ MAX_IMAGES = 4
 PROMPT_MAX = 20000
 IMAGE_MIMES = ("image/jpeg", "image/png", "image/gif", "image/webp")
 TOKEN = "test-token-0123456789"
-INSTALLED_VERSION = "0.3.9"
+INSTALLED_VERSION = "0.3.10"
+UPLOAD_CHUNK_BYTES = 4096
 SID_RE = r"^[A-Za-z0-9_-]+$"
 APK_PACKAGE = "com.opencode.pocket"
 
@@ -142,6 +143,8 @@ class MockPocket:
         self.download_requests = []  # dicts: range, status, bytes
         self.upload_fail_remaining = 0  # >0: fail N photo chunk requests with 503
         self.upload_chunk_hang = False  # True: hold photo chunk responses
+        self.upload_fail_above_bytes = 0  # >0: raw chunks larger than this get 408
+        self.upload_raw_reject = False  # True: every raw binary chunk gets 408 (force JSON mode)
         self.send_hang = False  # True: hold /send responses (test hung uploads)
         self.lock = threading.Lock()
         self.sessions = initial_sessions()
@@ -193,6 +196,8 @@ class MockPocket:
             self.download_requests.clear()
             self.upload_fail_remaining = 0
             self.upload_chunk_hang = False
+            self.upload_fail_above_bytes = 0
+            self.upload_raw_reject = False
             self.send_hang = False
             self.uploads.clear()
             self._next_id = 1
@@ -288,7 +293,7 @@ class MockPocket:
             "sha256": sha,
             "page_url": f"https://github.com/kotiruss/opencode-pocket/releases/tag/v{self.latest_version}",
             "download": "/api/m/app/download",
-            "server_version": "0.5.9",
+            "server_version": "0.5.10",
         }
 
     def _apk_bytes(self):
@@ -324,8 +329,9 @@ class _MockHandler(BaseHTTPRequestHandler):
         try:
             self.wfile.write(raw)
             self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, OSError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+            log.warning("HTTP %s %s -> %s response write failed (%s); check the client retry",
+                        self.command, self.path, status, type(exc).__name__)
         # Send FIN and let the peer drain, like the real Pocket server. Closing
         # the socket immediately after a large 206 body can reset the connection
         # on Windows/emulator NAT and truncate the response.
@@ -677,7 +683,7 @@ class _MockHandler(BaseHTTPRequestHandler):
                 }
                 mock.actions.append(("upload_init", sid, uid, name, size))
             log.info("upload init sid=%s id=%s name=%r mime=%s size=%d", sid, uid, name, mime, size)
-            self._send(200, {"ok": True, "upload_id": uid, "chunk_size": 65536,
+            self._send(200, {"ok": True, "upload_id": uid, "chunk_size": UPLOAD_CHUNK_BYTES,
                              "received": 0, "size": size})
             return
         if target == "init":
@@ -695,24 +701,55 @@ class _MockHandler(BaseHTTPRequestHandler):
         if method != "POST":
             self._error(405, "method not allowed")
             return
-        raw = self._read_raw()
-        if raw is None:
-            self._error(400, "bad chunk")
-            return
         try:
             offset = int((query.get("offset") or ["-1"])[0])
         except ValueError:
             offset = -1
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        is_json = ctype == "application/json"
+        if is_json:
+            body = self._read_json()
+            if body is None:
+                self._error(400, "bad json")
+                return
+            if offset < 0:
+                try:
+                    offset = int(body.get("offset"))
+                except (TypeError, ValueError):
+                    offset = -1
+            b64 = body.get("data")
+            if not isinstance(b64, str) or not b64.strip():
+                self._error(400, "Пустой фрагмент изображения.")
+                return
+            try:
+                raw = base64.b64decode("".join(b64.split()), validate=True)
+            except (binascii.Error, ValueError):
+                self._error(400, "Некорректные данные фрагмента.")
+                return
+        else:
+            raw = self._read_raw()
+            if raw is None:
+                self._error(400, "bad chunk")
+                return
         if offset < 0:
             self._error(400, "Некорректное смещение загрузки.")
+            return
+        if not is_json and (mock.upload_raw_reject
+                            or (mock.upload_fail_above_bytes > 0
+                                and len(raw) > mock.upload_fail_above_bytes)):
+            with mock.lock:
+                mock.actions.append(("upload_rejected", sid, target, offset, len(raw)))
+            log.info("upload raw chunk simulated timeout sid=%s id=%s offset=%d bytes=%d",
+                     sid, target, offset, len(raw))
+            self._error(408, "chunk read timeout")
             return
         if mock.upload_fail_remaining != 0:
             with mock.lock:
                 if mock.upload_fail_remaining > 0:
                     mock.upload_fail_remaining -= 1
                 mock.actions.append(("upload_fail", sid, target, offset))
-            log.info("upload chunk simulated failure sid=%s id=%s offset=%d bytes=%d",
-                     sid, target, offset, len(raw))
+            log.info("upload chunk simulated failure sid=%s id=%s offset=%d bytes=%d json=%s",
+                     sid, target, offset, len(raw), is_json)
             self._error(503, "mock upload chunk failure")
             return
         if mock.upload_chunk_hang:
@@ -736,11 +773,12 @@ class _MockHandler(BaseHTTPRequestHandler):
                 data.extend(b"\x00" * (offset + len(raw) - len(data)))
             data[offset:offset + len(raw)] = raw
             rec["received"] = max(rec["received"], offset + len(raw))
-            mock.actions.append(("upload_chunk", sid, target, offset, len(raw)))
+            mock.actions.append(("upload_chunk_json" if is_json else "upload_chunk",
+                                 sid, target, offset, len(raw)))
             received = rec["received"]
             size = rec["size"]
-        log.info("upload chunk sid=%s id=%s offset=%d bytes=%d received=%d/%d",
-                 sid, target, offset, len(raw), received, size)
+        log.info("upload chunk sid=%s id=%s offset=%d bytes=%d json=%s received=%d/%d",
+                 sid, target, offset, len(raw), is_json, received, size)
         self._send(200, {"ok": True, "upload_id": target, "received": received,
                          "size": size, "complete": received == size})
 

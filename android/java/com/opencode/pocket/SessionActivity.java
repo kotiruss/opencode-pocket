@@ -1713,8 +1713,11 @@ public class SessionActivity extends Activity {
                         for (int i = 0; i < images.size(); i++) {
                             totalBytes += images.get(i).data.length;
                         }
+                        final int allBytes = totalBytes;
                         int doneBytes = 0;
                         JSONArray uploadsArr = new JSONArray();
+                        int rememberedChunk = Prefs.getPhotoChunkBytes(SessionActivity.this, base);
+                        boolean rememberedJson = Prefs.getPhotoJsonMode(SessionActivity.this, base);
                         for (int index = 0; index < images.size(); index++) {
                             if (cancel.isCancelled()) {
                                 throw new ApiException(0, cancel.reason());
@@ -1722,7 +1725,8 @@ public class SessionActivity extends Activity {
                             final PendingImage img = images.get(index);
                             final int photoIndex = index;
                             final int photoBaseBytes = doneBytes;
-                            postSendProgress(seq, cancel, sentImages, photoIndex, photoBaseBytes, totalBytes, true);
+                            postSendProgress(seq, cancel, sentImages, photoIndex, photoBaseBytes, totalBytes,
+                                    true, null);
                             JSONObject init = new JSONObject();
                             init.put("name", img.name);
                             init.put("mime", img.mime);
@@ -1736,34 +1740,42 @@ public class SessionActivity extends Activity {
                             if (uploadId.length() == 0) {
                                 throw new ApiException(0, "Сервер не выдал идентификатор загрузки фото.");
                             }
-                            int chunkSize = initRes.optInt("chunk_size", 65536);
-                            if (chunkSize < 1024 || chunkSize > 256 * 1024) {
-                                chunkSize = 65536;
+                            int serverChunk = initRes.optInt("chunk_size", 4096);
+                            if (serverChunk < 512 || serverChunk > 256 * 1024) {
+                                serverChunk = 4096;
                             }
-                            int offset = 0;
-                            while (offset < img.data.length) {
-                                if (cancel.isCancelled()) {
-                                    throw new ApiException(0, cancel.reason());
-                                }
-                                postSendProgress(seq, cancel, sentImages, photoIndex,
-                                        photoBaseBytes + offset, totalBytes, false);
-                                int len = Math.min(chunkSize, img.data.length - offset);
-                                JSONObject chunkRes = ApiClient.uploadChunk(
-                                        base, token,
-                                        "/api/m/session/" + ApiClient.urlEncode(sid)
-                                                + "/upload/" + ApiClient.urlEncode(uploadId)
-                                                + "?offset=" + offset,
-                                        img.data, offset, len, cancel);
-                                int next = chunkRes.optInt("received", offset + len);
-                                offset = Math.max(offset + len, Math.min(next, img.data.length));
-                                postSendProgress(seq, cancel, sentImages, photoIndex,
-                                        photoBaseBytes + offset, totalBytes, false);
+                            // Если для этого сервера уже подобраны куски меньше — начинаем с них.
+                            int startChunk = serverChunk;
+                            if (rememberedChunk >= 512 && rememberedChunk < startChunk) {
+                                startChunk = rememberedChunk;
                             }
+                            ApiClient.UploadResult tuning = ApiClient.uploadPhotoData(
+                                    base, token,
+                                    "/api/m/session/" + ApiClient.urlEncode(sid)
+                                            + "/upload/" + ApiClient.urlEncode(uploadId),
+                                    img.data, startChunk, rememberedJson, cancel,
+                                    new ApiClient.UploadListener() {
+                                        public void onUploadProgress(int sentBytesPhoto, int totalBytesPhoto,
+                                                                     int chunkBytes, boolean jsonMode,
+                                                                     String note) {
+                                            if (note != null) {
+                                                Log.i(TAG, "photo upload adjust sid=" + sid + " index="
+                                                        + (photoIndex + 1) + "/" + sentImages + " note=" + note
+                                                        + " chunk=" + chunkBytes + " json=" + jsonMode);
+                                            }
+                                            postSendProgress(seq, cancel, sentImages, photoIndex,
+                                                    photoBaseBytes + sentBytesPhoto, allBytes, false, note);
+                                        }
+                                    });
                             doneBytes += img.data.length;
                             uploadsArr.put(uploadId);
+                            Prefs.setPhotoTuning(SessionActivity.this, base, tuning.chunkBytes, tuning.jsonMode);
+                            rememberedChunk = tuning.chunkBytes;
+                            rememberedJson = tuning.jsonMode;
                             Log.i(TAG, "photo uploaded sid=" + sid + " index=" + (index + 1) + "/"
                                     + sentImages + " name=" + img.name + " bytes=" + img.bytes
-                                    + " chunks=" + ((img.data.length + chunkSize - 1) / chunkSize));
+                                    + " chunks=" + ((img.data.length + tuning.chunkBytes - 1) / tuning.chunkBytes)
+                                    + " chunk_size=" + tuning.chunkBytes + " json=" + tuning.jsonMode);
                         }
                         body.put("uploads", uploadsArr);
                     }
@@ -1825,7 +1837,7 @@ public class SessionActivity extends Activity {
     /** Updates upload progress and resets the idle watchdog; always called on the UI thread. */
     private void postSendProgress(final int seq, final ApiClient.CancelToken cancel, final int sentImages,
                                   final int photoIndex, final int sentBytes, final int totalBytes,
-                                  final boolean startingPhoto) {
+                                  final boolean startingPhoto, final String note) {
         runOnUiThread(new Runnable() {
             public void run() {
                 if (seq != sendSeq || !sending || cancel.isCancelled()) {
@@ -1836,10 +1848,14 @@ public class SessionActivity extends Activity {
                 String prefix = sentImages > 1
                         ? "Отправка фото " + (photoIndex + 1) + "/" + sentImages + "… "
                         : "Отправка фото… ";
-                if (startingPhoto && sentImages == 1 && pct == 0) {
+                if (startingPhoto && sentImages == 1 && pct == 0 && note == null) {
                     setStatus(Ui.COLOR_MUTED, "Отправка фото…");
                 } else {
-                    setStatus(Ui.COLOR_MUTED, prefix + pct + "%");
+                    String text = prefix + pct + "%";
+                    if (note != null && note.length() > 0) {
+                        text += " · " + note;
+                    }
+                    setStatus(Ui.COLOR_MUTED, text);
                 }
             }
         });

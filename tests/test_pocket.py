@@ -4,6 +4,8 @@ import http.client
 import io
 import json
 import os
+import socket
+import sys
 import tempfile
 import threading
 import time
@@ -1166,7 +1168,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(st, 200, data)
         uid = data["upload_id"]
         self.assertEqual(data["size"], len(png))
-        self.assertEqual(data["chunk_size"], 64 * 1024)
+        self.assertEqual(data["chunk_size"], 4 * 1024)
         self.assertRegex(uid, r"^[A-Za-z0-9_-]{16,64}$")
 
         chunk_size = data["chunk_size"]
@@ -1253,6 +1255,163 @@ class WebTests(unittest.TestCase):
                             body={"text": "x", "uploads": five})
         self.assertEqual(st, 400, data)
         self.assertEqual(len(self.oc.calls), before)
+
+    def test_mobile_chunked_photo_json_fallback(self):
+        import base64 as _b64
+        token, _ = self.server.auth.create_pair_token("json-chunks")
+        st, data = self.api("POST", "/api/m/pair", body={"code": token, "name": "json-chunks"})
+        self.assertEqual(st, 200, data)
+        api_token = data["token"]
+        old_uploads = self.server.uploads
+        upload_dir = Path(self.tmp.name) / "uploads-json-test"
+        self.server.uploads = UploadStore(upload_dir)
+        self.addCleanup(setattr, self.server, "uploads", old_uploads)
+        self.oc.calls.clear()
+
+        png = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 100 + b"tail"
+        st, data = self.api("POST", "/api/m/session/ses_active/upload/init", token=api_token, body={
+            "name": "json-fallback.png", "mime": "image/png", "size": len(png),
+            "sha256": hashlib.sha256(png).hexdigest(),
+        })
+        self.assertEqual(st, 200, data)
+        self.assertEqual(data["chunk_size"], 4 * 1024)
+        uid = data["upload_id"]
+        chunk_size = 512  # small JSON base64 chunks (the APK's fallback transport)
+        offset = 0
+        while offset < len(png):
+            chunk = png[offset:offset + chunk_size]
+            payload = {"offset": offset, "data": _b64.b64encode(chunk).decode("ascii")}
+            # offset may come from the JSON body when the query parameter is omitted
+            st, raw = self._raw_api("POST", f"/api/m/session/ses_active/upload/{uid}", token=api_token,
+                                    raw=json.dumps(payload).encode("utf-8"),
+                                    headers={"Content-Type": "application/json; charset=utf-8"})
+            self.assertEqual(st, 200, raw)
+            res = json.loads(raw)
+            self.assertEqual(res["received"], offset + len(chunk))
+            offset += len(chunk)
+        st, data = self.api("POST", "/api/m/session/ses_active/send", token=api_token,
+                            body={"text": "", "uploads": [uid]})
+        self.assertEqual(st, 200, data)
+        self.assertEqual(data, {"ok": True, "images": 1})
+        sent = [c for c in self.oc.calls if c[0] == "send_prompt" and len(c) == 4]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][3], [{
+            "uri": "data:image/png;base64," + _b64.b64encode(png).decode("ascii"),
+            "name": "json-fallback.png",
+        }])
+
+        # Invalid JSON chunks are rejected without touching the upload.
+        st, data = self.api("POST", "/api/m/session/ses_active/upload/init", token=api_token, body={
+            "name": "bad.png", "mime": "image/png", "size": 100,
+        })
+        uid2 = data["upload_id"]
+        st, raw = self._raw_api("POST", f"/api/m/session/ses_active/upload/{uid2}",
+                                token=api_token,
+                                raw=json.dumps({"offset": 0, "data": "!!!notbase64"}).encode("utf-8"),
+                                headers={"Content-Type": "application/json"})
+        self.assertEqual(st, 400, raw)
+        st, raw = self._raw_api("POST", f"/api/m/session/ses_active/upload/{uid2}?offset=0",
+                                token=api_token,
+                                raw=json.dumps({"offset": 0, "data": ""}).encode("utf-8"),
+                                headers={"Content-Type": "application/json"})
+        self.assertEqual(st, 400, raw)
+        # Query offset has priority over the JSON body offset.
+        good = _b64.b64encode(b"x" * 10).decode("ascii")
+        st, raw = self._raw_api("POST", f"/api/m/session/ses_active/upload/{uid2}?offset=0",
+                                token=api_token,
+                                raw=json.dumps({"offset": 50, "data": good}).encode("utf-8"),
+                                headers={"Content-Type": "application/json"})
+        self.assertEqual(st, 200, raw)
+        self.assertEqual(json.loads(raw)["received"], 10)
+
+    def test_upload_raw_chunk_timeout_logs_partial_bytes(self):
+        from pocket import web as web_module
+        token, _ = self.server.auth.create_pair_token("raw-timeout")
+        st, data = self.api("POST", "/api/m/pair", body={"code": token, "name": "raw-timeout"})
+        self.assertEqual(st, 200, data)
+        api_token = data["token"]
+        old_uploads = self.server.uploads
+        upload_dir = Path(self.tmp.name) / "uploads-timeout-test"
+        self.server.uploads = UploadStore(upload_dir)
+        self.addCleanup(setattr, self.server, "uploads", old_uploads)
+        st, data = self.api("POST", "/api/m/session/ses_active/upload/init", token=api_token, body={
+            "name": "slow.png", "mime": "image/png", "size": 4096,
+        })
+        uid = data["upload_id"]
+        old_timeout = web_module.RAW_READ_TIMEOUT
+        web_module.RAW_READ_TIMEOUT = 0.4
+        self.addCleanup(setattr, web_module, "RAW_READ_TIMEOUT", old_timeout)
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+            try:
+                head = (
+                    f"POST /api/m/session/ses_active/upload/{uid}?offset=0 HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{self.port}\r\n"
+                    f"Authorization: Bearer {api_token}\r\n"
+                    "Content-Type: application/octet-stream\r\n"
+                    "Content-Length: 4096\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii")
+                sock.sendall(head + b"\x89PNG" + b"x" * 96)
+                resp = b""
+                while True:
+                    part = sock.recv(4096)
+                    if not part:
+                        break
+                    resp += part
+                    if b"chunk read timeout" in resp:
+                        break
+            finally:
+                sock.close()
+        self.assertTrue(resp.startswith(b"HTTP/1.0 408"), resp[:80])
+        self.assertIn(b"chunk read timeout", resp)
+        logs = stderr.getvalue()
+        self.assertIn("raw read timeout: got=100/4096", logs)
+        self.assertIn("after=0.", logs)
+        # The timed-out chunk was not stored.
+        self.assertEqual(self.server.uploads.status("ses_active", uid)["received"], 0)
+
+    def test_upload_raw_chunk_expect_100_continue(self):
+        token, _ = self.server.auth.create_pair_token("raw-expect")
+        st, data = self.api("POST", "/api/m/pair", body={"code": token, "name": "raw-expect"})
+        self.assertEqual(st, 200, data)
+        api_token = data["token"]
+        old_uploads = self.server.uploads
+        upload_dir = Path(self.tmp.name) / "uploads-expect-test"
+        self.server.uploads = UploadStore(upload_dir)
+        self.addCleanup(setattr, self.server, "uploads", old_uploads)
+        payload = b"\x89PNG\r\n\x1a\n" + b"z" * 56
+        st, data = self.api("POST", "/api/m/session/ses_active/upload/init", token=api_token, body={
+            "name": "expect.png", "mime": "image/png", "size": len(payload),
+        })
+        uid = data["upload_id"]
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        try:
+            head = (
+                f"POST /api/m/session/ses_active/upload/{uid}?offset=0 HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Authorization: Bearer {api_token}\r\n"
+                "Content-Type: application/octet-stream\r\n"
+                f"Content-Length: {len(payload)}\r\n"
+                "Expect: 100-continue\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(head)
+            interim = sock.recv(1024)
+            self.assertTrue(interim.startswith(b"HTTP/1.1 100 Continue"), interim)
+            sock.sendall(payload)
+            resp = b""
+            while True:
+                part = sock.recv(4096)
+                if not part:
+                    break
+                resp += part
+        finally:
+            sock.close()
+        self.assertTrue(resp.startswith(b"HTTP/1.0 200"), resp[:80])
+        self.assertIn(f'"received": {len(payload)}'.encode("ascii"), resp)
+        self.assertEqual(self.server.uploads.status("ses_active", uid)["complete"], True)
 
     def test_mobile_session_management(self):
         token, _ = self.server.auth.create_pair_token("apk-manage")

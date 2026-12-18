@@ -11,6 +11,9 @@ final class Prefs {
     private static final String KEY_DARK = "dark_theme";
     private static final String KEY_PENDING_APK = "pending_apk";
     private static final String KEY_LAST_UPDATE_CHECK = "last_update_check";
+    private static final String KEY_PHOTO_URL = "photo_tuning_url";
+    private static final String KEY_PHOTO_CHUNK = "photo_chunk_bytes";
+    private static final String KEY_PHOTO_JSON = "photo_json_mode";
 
     private Prefs() {}
 
@@ -56,6 +59,31 @@ final class Prefs {
 
     static void setLastUpdateCheck(Context ctx, long millis) {
         sp(ctx).edit().putLong(KEY_LAST_UPDATE_CHECK, millis).commit();
+    }
+
+    /** Рабочий размер куска фото для этого сервера (0 — ещё не подобран). */
+    static int getPhotoChunkBytes(Context ctx, String baseUrl) {
+        SharedPreferences p = sp(ctx);
+        if (!p.getString(KEY_PHOTO_URL, "").equals(baseUrl == null ? "" : baseUrl)) {
+            return 0;
+        }
+        return p.getInt(KEY_PHOTO_CHUNK, 0);
+    }
+
+    static boolean getPhotoJsonMode(Context ctx, String baseUrl) {
+        SharedPreferences p = sp(ctx);
+        if (!p.getString(KEY_PHOTO_URL, "").equals(baseUrl == null ? "" : baseUrl)) {
+            return false;
+        }
+        return p.getBoolean(KEY_PHOTO_JSON, false);
+    }
+
+    static void setPhotoTuning(Context ctx, String baseUrl, int chunkBytes, boolean jsonMode) {
+        sp(ctx).edit()
+                .putString(KEY_PHOTO_URL, baseUrl == null ? "" : baseUrl)
+                .putInt(KEY_PHOTO_CHUNK, chunkBytes)
+                .putBoolean(KEY_PHOTO_JSON, jsonMode)
+                .commit();
     }
 
     static String deviceName() {

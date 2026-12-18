@@ -191,7 +191,7 @@ def test_update_check_reports_installed_version_by_default(server):
     base = f"http://127.0.0.1:{server.port}"
     status, body = call(base, "GET", "/api/m/app/update")
     assert status == 200
-    assert body["latest_version"] == "0.3.9"
+    assert body["latest_version"] == "0.3.10"
     assert body["download"] == "/api/m/app/download"
     status, _ = call(base, "GET", "/api/m/app/download")
     assert status == 404
@@ -210,7 +210,7 @@ def test_chunked_upload_and_range_download(server):
     })
     assert status == 200, body
     uid = body["upload_id"]
-    assert body["chunk_size"] == 65536
+    assert body["chunk_size"] == 4096
 
     def post_chunk(offset, chunk):
         req = urllib.request.Request(
@@ -223,7 +223,7 @@ def test_chunked_upload_and_range_download(server):
 
     offset = 0
     while offset < len(png):
-        chunk = png[offset:offset + 65536]
+        chunk = png[offset:offset + 4096]
         st, res = post_chunk(offset, chunk)
         assert st == 200 and res["received"] == offset + len(chunk)
         offset += len(chunk)
@@ -247,3 +247,68 @@ def test_chunked_upload_and_range_download(server):
         assert resp.read() == apk[100:200]
         assert resp.headers["Content-Range"] == f"bytes 100-199/{len(apk)}"
     server._apk_bytes = lambda: None
+
+
+def test_chunked_upload_json_mode_and_rejections(server):
+    base = f"http://127.0.0.1:{server.port}"
+    png = b"\x89PNG\r\n\x1a\n" + b"q" * 5000
+    status, body = call(base, "POST", "/api/m/session/ses_active/upload/init", {
+        "name": "json.png", "mime": "image/png", "size": len(png),
+        "sha256": hashlib.sha256(png).hexdigest(),
+    })
+    assert status == 200 and body["chunk_size"] == 4096
+    uid = body["upload_id"]
+
+    # Raw chunk larger than the configured limit gets 408; JSON base64 chunks pass.
+    server.upload_fail_above_bytes = 1024
+    req = urllib.request.Request(
+        f"{base}/api/m/session/ses_active/upload/{uid}?offset=0", data=png[:2048], method="POST",
+        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/octet-stream"},
+    )
+    try:
+        urllib.request.urlopen(req, timeout=5)
+        raise AssertionError("raw chunk should be rejected with 408")
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 408
+
+    def post_json(offset, chunk):
+        payload = json.dumps({"offset": offset, "data": base64.b64encode(chunk).decode("ascii")}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base}/api/m/session/ses_active/upload/{uid}?offset={offset}", data=payload, method="POST",
+            headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json; charset=utf-8"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    offset = 0
+    while offset < len(png):
+        chunk = png[offset:offset + 1024]
+        st, res = post_json(offset, chunk)
+        assert st == 200 and res["received"] == offset + len(chunk)
+        offset += len(chunk)
+    status, body = call(base, "POST", "/api/m/session/ses_active/send", {"text": "", "uploads": [uid]})
+    assert status == 200 and body == {"ok": True, "images": 1}
+    assert base64.b64decode(server.last_send["images"][0]["base64"]) == png
+    with server.lock:
+        actions = list(server.actions)
+    assert sum(1 for a in actions if a[0] == "upload_rejected") == 1
+    json_chunks = [a for a in actions if a[0] == "upload_chunk_json"]
+    assert len(json_chunks) == (len(png) + 1023) // 1024
+    assert all(a[4] <= 1024 for a in json_chunks)
+
+    # Every raw chunk can be rejected to force the JSON transport.
+    server.upload_fail_above_bytes = 0
+    server.upload_raw_reject = True
+    status, body = call(base, "POST", "/api/m/session/ses_active/upload/init", {
+        "name": "raw-reject.png", "mime": "image/png", "size": len(png),
+    })
+    uid2 = body["upload_id"]
+    req = urllib.request.Request(
+        f"{base}/api/m/session/ses_active/upload/{uid2}?offset=0", data=png[:1024], method="POST",
+        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/octet-stream"},
+    )
+    try:
+        urllib.request.urlopen(req, timeout=5)
+        raise AssertionError("raw chunk should be rejected with 408")
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 408

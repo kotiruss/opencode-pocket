@@ -690,7 +690,7 @@ def test_send_large_photo_is_compressed(app):
     app.shot("11_large_photo_attached")
 
     app.tap_text("Отправить")
-    app.wait_action("send", timeout=30)
+    app.wait_action("send", timeout=120)
     sent = app.mock.last_send
     assert sent["text"] == "" and len(sent["images"]) == 1
     img = sent["images"][0]
@@ -764,7 +764,7 @@ def test_photo_upload_retries_failed_chunk(app):
     with app.mock.lock:
         fails = [a for a in app.mock.actions if a[0] == "upload_fail"]
         chunks = [a for a in app.mock.actions if a[0] == "upload_chunk"]
-    expected_chunks = (len(png) + 65535) // 65536
+    expected_chunks = (len(png) + 4095) // 4096
     log.info("chunk upload stats: failures=%d successful_chunks=%d expected_chunks=%d",
              len(fails), len(chunks), expected_chunks)
     assert len(fails) == 2
@@ -776,6 +776,147 @@ def test_photo_upload_retries_failed_chunk(app):
     app.wait_text_contains("[вложений: 1]", timeout=20)
     app.wait_gone_contains("Фото: 1", timeout=15)
     app.shot("11_photo_chunk_retry_sent")
+
+
+def test_photo_upload_shrinks_chunks_on_raw_timeout(app):
+    """A 408 makes the APK shrink raw chunks (4 KB -> 2 KB) and remember the size."""
+    png = _make_noisy_png(320, 240, seed=13)
+    log.info("generated shrink-test PNG: %d bytes", len(png))
+    assert len(png) > 3 * 4096, "photo must need several 4 KB chunks"
+    remote = "/sdcard/Download/pocket_shrink_photo.png"
+    local = app.shots_dir / "pocket_shrink_photo.png"
+    local.write_bytes(png)
+    app.adb.shell(["mkdir", "-p", "/sdcard/Download"])
+    app.adb.shell(["rm", "-f", remote])
+    app.adb.push(str(local), remote)
+    scan = app.adb.shell([
+        "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+        "-d", "file://" + remote,
+    ])
+    log.info("pushed shrink-test photo %s (%d bytes); scan: %s", remote, len(png),
+             " ".join((scan or "").split())[:200])
+    time.sleep(1.5)
+
+    app.login()
+    app.tap_text("Активная сессия")
+    app.wait_text("Привет, агент!", timeout=25)
+    app.tap_text("Фото")
+    app.wait_text("Прикрепить фото")
+    app.tap_text("Выбрать из галереи")
+    _pick_from_downloads(app, "pocket_shrink_photo")
+    app.wait_text_contains("Фото: 1", timeout=30)
+
+    # Raw 4 KB bodies "time out" (408); 2 KB bodies pass.
+    app.mock.upload_fail_above_bytes = 2048
+    log.info("armed raw timeout for chunks larger than 2048 bytes")
+    app.tap_text("Отправить")
+    app.wait_action("send", timeout=60)
+    sent = app.mock.last_send
+    assert sent["text"] == "" and len(sent["images"]) == 1
+    img = sent["images"][0]
+    assert img["name"] == "pocket_shrink_photo.png"
+    assert img["bytes"] == len(png) and base64.b64decode(img["base64"]) == png
+    with app.mock.lock:
+        rejected = [a for a in app.mock.actions if a[0] == "upload_rejected"]
+        chunks = [a for a in app.mock.actions if a[0] == "upload_chunk"]
+    log.info("shrink stats: rejected=%s chunks=%d max_chunk=%d",
+             [r[4] for r in rejected], len(chunks), max(c[4] for c in chunks))
+    assert len(rejected) == 1 and rejected[0][4] == 4096
+    assert chunks and max(c[4] for c in chunks) <= 2048
+    assert sum(c[4] for c in chunks) == len(png)
+    logs = app.shell(["logcat", "-d", "-v", "time", "-s", "PocketSession:V", "PocketApi:V"])
+    assert "shrinking chunk to 2048 bytes" in logs
+    assert "photo uploaded sid=ses_active index=1/1 name=pocket_shrink_photo.png" in logs
+    assert "chunk_size=2048 json=false" in logs
+    app.wait_text_contains("[вложений: 1]", timeout=20)
+    app.wait_gone_contains("Фото: 1", timeout=15)
+    app.shot("11_photo_shrunk_sent")
+
+    # The learned chunk size is reused for the next photo (no new 4 KB attempts).
+    small = _make_png(64, 48, (90, 160, 80))
+    remote2 = "/sdcard/Download/pocket_shrink_small.png"
+    local2 = app.shots_dir / "pocket_shrink_small.png"
+    local2.write_bytes(small)
+    app.adb.shell(["rm", "-f", remote2])
+    app.adb.push(str(local2), remote2)
+    app.adb.shell([
+        "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+        "-d", "file://" + remote2,
+    ])
+    time.sleep(1.5)
+    app.tap_text("Фото")
+    app.wait_text("Прикрепить фото")
+    app.tap_text("Выбрать из галереи")
+    _pick_from_downloads(app, "pocket_shrink_small")
+    app.wait_text_contains("Фото: 1", timeout=30)
+    before_rejected = len(rejected)
+    app.tap_text("Отправить")
+    app.wait_until(lambda: app.mock.find_action("send") is not None and app.mock.last_send is not sent,
+                   timeout=40, what="second photo sent")
+    with app.mock.lock:
+        rejected2 = [a for a in app.mock.actions if a[0] == "upload_rejected"]
+    assert len(rejected2) == before_rejected, "remembered 2 KB chunk size must not trigger 4 KB probes"
+    app.wait_until(lambda: app.screen_texts().count("[вложений: 1]") >= 2, timeout=20,
+                   what="two photo messages in the session")
+    logs2 = app.shell(["logcat", "-d", "-v", "time", "-s", "PocketSession:V", "PocketApi:V"])
+    assert "name=pocket_shrink_small.png bytes=174 chunks=1 chunk_size=2048 json=false" in logs2
+    app.shot("11_photo_shrink_remembered")
+
+
+def test_photo_upload_falls_back_to_json_chunks(app):
+    """If every raw binary chunk gets 408, the APK switches to small JSON base64 chunks."""
+    png = _make_noisy_png(160, 120, seed=17)
+    log.info("generated JSON-fallback test PNG: %d bytes", len(png))
+    assert len(png) > 2 * 1024, "photo must need several chunks"
+    remote = "/sdcard/Download/pocket_json_photo.png"
+    local = app.shots_dir / "pocket_json_photo.png"
+    local.write_bytes(png)
+    app.adb.shell(["mkdir", "-p", "/sdcard/Download"])
+    app.adb.shell(["rm", "-f", remote])
+    app.adb.push(str(local), remote)
+    scan = app.adb.shell([
+        "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+        "-d", "file://" + remote,
+    ])
+    log.info("pushed JSON-fallback photo %s (%d bytes); scan: %s", remote, len(png),
+             " ".join((scan or "").split())[:200])
+    time.sleep(1.5)
+
+    app.login()
+    app.tap_text("Активная сессия")
+    app.wait_text("Привет, агент!", timeout=25)
+    app.tap_text("Фото")
+    app.wait_text("Прикрепить фото")
+    app.tap_text("Выбрать из галереи")
+    _pick_from_downloads(app, "pocket_json_photo")
+    app.wait_text_contains("Фото: 1", timeout=30)
+
+    app.mock.upload_raw_reject = True
+    log.info("armed 408 for every raw binary chunk")
+    app.tap_text("Отправить")
+    app.wait_action("send", timeout=60)
+    sent = app.mock.last_send
+    assert sent["text"] == "" and len(sent["images"]) == 1
+    img = sent["images"][0]
+    assert img["name"] == "pocket_json_photo.png"
+    assert img["bytes"] == len(png) and base64.b64decode(img["base64"]) == png
+    with app.mock.lock:
+        rejected = [a for a in app.mock.actions if a[0] == "upload_rejected"]
+        json_chunks = [a for a in app.mock.actions if a[0] == "upload_chunk_json"]
+        raw_chunks = [a for a in app.mock.actions if a[0] == "upload_chunk"]
+    log.info("json fallback stats: raw_rejected=%d raw_chunks=%d json_chunks=%d json_sum=%d",
+             len(rejected), len(raw_chunks), len(json_chunks), sum(c[4] for c in json_chunks))
+    assert len(raw_chunks) == 0
+    assert [r[4] for r in rejected] == [4096, 2048, 1024]
+    assert json_chunks and max(c[4] for c in json_chunks) <= 1024
+    assert sum(c[4] for c in json_chunks) == len(png)
+    logs = app.shell(["logcat", "-d", "-v", "time", "-s", "PocketSession:V", "PocketApi:V"])
+    assert "switching to JSON base64 chunks" in logs
+    assert "photo uploaded sid=ses_active index=1/1 name=pocket_json_photo.png" in logs
+    assert "chunk_size=1024 json=true" in logs
+    app.wait_text_contains("[вложений: 1]", timeout=20)
+    app.wait_gone_contains("Фото: 1", timeout=15)
+    app.shot("11_photo_json_fallback_sent")
 
 
 def test_stop_works_while_photo_chunk_is_hung(app):

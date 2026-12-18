@@ -4,6 +4,11 @@ Large base64 JSON posts from a phone over a mobile tunnel are fragile: they are
 33% bigger than the image, cannot be resumed, and one dropped TCP connection
 loses the whole upload. The phone therefore uploads raw image bytes in small,
 idempotent chunks and sends a tiny JSON prompt referencing the finished files.
+
+Chunks are deliberately tiny (a few KiB): on some mobile networks/tunnels even
+a 64 KiB streamed request body never arrives (headers reach Pocket, body stalls
+until timeout). The phone may also send a chunk wrapped in JSON base64
+(``{"offset": N, "data": "..."}``) when raw binary chunks keep failing.
 """
 
 from __future__ import annotations
@@ -22,11 +27,26 @@ from . import config
 
 UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 UPLOAD_TTL_SECONDS = 2 * 60 * 60
-UPLOAD_CHUNK_BYTES = 64 * 1024
+# 4 KiB default: small enough to pass flaky mobile uplinks; the APK shrinks
+# further (down to 1 KiB raw / 512 B JSON) if a chunk still times out.
+UPLOAD_CHUNK_BYTES = 4 * 1024
+MIN_UPLOAD_CHUNK_BYTES = 512
 MAX_UPLOAD_CHUNK_BYTES = 256 * 1024
 MAX_UPLOAD_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_UPLOAD_IMAGES = 4
 ALLOWED_MIMES = ("image/jpeg", "image/png", "image/gif", "image/webp")
+
+
+def upload_chunk_bytes() -> int:
+    """Chunk size suggested to the APK; can be tuned via POCKET_UPLOAD_CHUNK_BYTES."""
+    raw = (os.environ.get("POCKET_UPLOAD_CHUNK_BYTES") or "").strip()
+    try:
+        value = int(raw) if raw else 0
+    except ValueError:
+        value = 0
+    if value <= 0:
+        return UPLOAD_CHUNK_BYTES
+    return max(MIN_UPLOAD_CHUNK_BYTES, min(MAX_UPLOAD_CHUNK_BYTES, value))
 
 
 class UploadError(Exception):
@@ -177,7 +197,7 @@ class UploadStore:
         return {
             "ok": True,
             "upload_id": upload_id,
-            "chunk_size": UPLOAD_CHUNK_BYTES,
+            "chunk_size": upload_chunk_bytes(),
             "received": 0,
             "size": size_int,
         }

@@ -14,6 +14,7 @@ import java.net.URL;
 import java.net.UnknownHostException;
 import java.nio.charset.Charset;
 
+import android.util.Base64;
 import android.util.Log;
 
 import javax.net.ssl.HttpsURLConnection;
@@ -36,8 +37,19 @@ final class ApiClient {
     private static final int DOWNLOAD_CHUNK_ATTEMPTS = 4;
     private static final int DOWNLOAD_CONNECT_TIMEOUT_MS = 15000;
     private static final int DOWNLOAD_READ_TIMEOUT_MS = 20000;
-    /** Один чанк фото — 64 КБ; такие запросы проходят даже через нестабильную мобильную сеть. */
-    private static final int UPLOAD_CHUNK_ATTEMPTS = 4;
+    /**
+     * Фото уходят маленькими кусками: на некоторых мобильных сетях тело запроса
+     * даже в 64 КБ не доходит до сервера (заголовки приходят, тело висит до
+     * таймаута). Стартовый размер приходит от сервера (4 КБ); при таймауте
+     * кусок дробится до 1 КБ, затем включается JSON base64 (до 512 Б), который
+     * идёт тем же маленьким JSON-путём, что и обычные сообщения.
+     */
+    private static final int UPLOAD_FALLBACK_CHUNK_BYTES = 4096;
+    private static final int UPLOAD_MIN_RAW_CHUNK_BYTES = 1024;
+    private static final int UPLOAD_MIN_JSON_CHUNK_BYTES = 512;
+    private static final int UPLOAD_MAX_CHUNK_BYTES = 256 * 1024;
+    private static final int UPLOAD_CHUNK_READ_TIMEOUT_MS = 20000;
+    private static final int UPLOAD_SERVER_ATTEMPTS = 3;
 
     interface DownloadProgress {
         void onProgress(long read, long total);
@@ -559,46 +571,154 @@ final class ApiClient {
                 + (e.getMessage() == null ? "" : " (" + e.getMessage() + ")");
     }
 
+    /** Прогресс/попытка загрузки фото; вызывается из фонового потока загрузки. */
+    interface UploadListener {
+        void onUploadProgress(int sentBytes, int totalBytes, int chunkBytes, boolean jsonMode, String note);
+    }
+
+    /** Подобранные для этой сети размер куска и транспорт (raw или JSON base64). */
+    static final class UploadResult {
+        final int chunkBytes;
+        final boolean jsonMode;
+
+        UploadResult(int chunkBytes, boolean jsonMode) {
+            this.chunkBytes = chunkBytes;
+            this.jsonMode = jsonMode;
+        }
+    }
+
     /**
-     * Uploads one raw photo chunk (idempotent by offset), retrying transient
-     * network errors. Cancellation disconnects the active request immediately.
+     * Загружает фото целиком адаптивными кусками. При таймауте/обрыве (status 0
+     * или 408) кусок дробится пополам: 4 КБ → 2 КБ → 1 КБ, затем транспорт
+     * переключается на JSON base64 (1 КБ → 512 Б), который идёт тем же маленьким
+     * JSON-путём, что и обычные сообщения. Серверные 5xx/429 считаются
+     * временными и повторяются тем же размером. Отмена разрывает соединение.
      */
-    static JSONObject uploadChunk(String baseUrl, String token, String path, byte[] data, int offset, int length,
-                                  CancelToken cancel) throws ApiException {
-        ApiException last = null;
-        for (int attempt = 1; attempt <= UPLOAD_CHUNK_ATTEMPTS; attempt++) {
+    static UploadResult uploadPhotoData(String baseUrl, String token, String uploadPath, byte[] data,
+                                        int initialChunkBytes, boolean startJsonMode, CancelToken cancel,
+                                        UploadListener listener) throws ApiException {
+        int chunk = initialChunkBytes;
+        if (chunk <= 0 || chunk > UPLOAD_MAX_CHUNK_BYTES) {
+            chunk = UPLOAD_FALLBACK_CHUNK_BYTES;
+        }
+        boolean jsonMode = startJsonMode;
+        if (jsonMode) {
+            if (chunk < UPLOAD_MIN_JSON_CHUNK_BYTES) {
+                chunk = UPLOAD_MIN_JSON_CHUNK_BYTES;
+            }
+            if (chunk > UPLOAD_MIN_RAW_CHUNK_BYTES) {
+                chunk = UPLOAD_MIN_RAW_CHUNK_BYTES;
+            }
+        } else if (chunk < UPLOAD_MIN_RAW_CHUNK_BYTES) {
+            chunk = UPLOAD_MIN_RAW_CHUNK_BYTES;
+        }
+        int offset = 0;
+        int transientFailures = 0;
+        int minSizeFailures = 0;
+        while (offset < data.length) {
             if (cancel != null && cancel.isCancelled()) {
                 throw new ApiException(0, cancel.reason());
             }
+            int len = Math.min(chunk, data.length - offset);
+            if (listener != null) {
+                listener.onUploadProgress(offset, data.length, len, jsonMode, null);
+            }
             try {
-                return uploadChunkOnce(baseUrl, token, path, data, offset, length, cancel);
+                JSONObject res = uploadChunkOnce(baseUrl, token, uploadPath + "?offset=" + offset,
+                        data, offset, len, cancel, jsonMode);
+                int received = res.optInt("received", offset + len);
+                int next = Math.max(offset + len, Math.min(received, data.length));
+                offset = Math.min(next, data.length);
+                transientFailures = 0;
+                minSizeFailures = 0;
+                Log.i(TAG, "photo chunk ok offset=" + offset + "/" + data.length + " sent=" + len
+                        + " mode=" + (jsonMode ? "json" : "raw") + " chunk=" + chunk);
             } catch (ApiException e) {
                 if (cancel != null && cancel.isCancelled()) {
                     throw new ApiException(0, cancel.reason());
                 }
-                last = e;
-                boolean retry = attempt < UPLOAD_CHUNK_ATTEMPTS
-                        && (e.status == 0 || e.status == 408 || e.status == 429
-                        || e.status == 500 || e.status == 502 || e.status == 503 || e.status == 504);
-                Log.w(TAG, "POST " + path + " chunk offset=" + offset + " attempt=" + attempt
-                        + " failed: HTTP " + e.status + " " + e.getMessage()
-                        + (retry ? " (retrying)" : ""));
-                if (!retry) {
-                    throw e;
-                }
-                try {
-                    Thread.sleep(RETRY_DELAY_MS * attempt);
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
+                boolean sizeOrNetwork = e.status == 0 || e.status == 408;
+                boolean transientServer = e.status == 429 || e.status == 500 || e.status == 502
+                        || e.status == 503 || e.status == 504;
+                Log.w(TAG, "POST " + uploadPath + " chunk offset=" + offset + " len=" + len
+                        + " mode=" + (jsonMode ? "json" : "raw") + " failed: HTTP " + e.status
+                        + " " + e.getMessage());
+                if (sizeOrNetwork) {
+                    transientFailures = 0;
+                    if (!jsonMode && len > UPLOAD_MIN_RAW_CHUNK_BYTES) {
+                        chunk = Math.max(UPLOAD_MIN_RAW_CHUNK_BYTES, Math.min(chunk, len) / 2);
+                        minSizeFailures = 0;
+                        Log.i(TAG, "upload chunk failed at this size: shrinking chunk to " + chunk
+                                + " bytes (retrying)");
+                        notifyDowngrade(listener, offset, data.length, chunk, false, "кусок " + chunkLabel(chunk));
+                        continue;
+                    }
+                    if (!jsonMode) {
+                        jsonMode = true;
+                        chunk = UPLOAD_MIN_RAW_CHUNK_BYTES;
+                        minSizeFailures = 0;
+                        Log.i(TAG, "raw upload chunks failed: switching to JSON base64 chunks of " + chunk
+                                + " bytes (retrying)");
+                        notifyDowngrade(listener, offset, data.length, chunk, true,
+                                "JSON-кусочки " + chunkLabel(chunk));
+                        continue;
+                    }
+                    if (len > UPLOAD_MIN_JSON_CHUNK_BYTES) {
+                        chunk = Math.max(UPLOAD_MIN_JSON_CHUNK_BYTES, Math.min(chunk, len) / 2);
+                        minSizeFailures = 0;
+                        Log.i(TAG, "JSON upload chunk failed: shrinking chunk to " + chunk + " bytes (retrying)");
+                        notifyDowngrade(listener, offset, data.length, chunk, true,
+                                "JSON-кусочки " + chunkLabel(chunk));
+                        continue;
+                    }
+                    minSizeFailures++;
+                    if (minSizeFailures >= 2) {
+                        throw e;
+                    }
+                    Log.w(TAG, "POST " + uploadPath + " chunk offset=" + offset + " at minimum size failed: HTTP "
+                            + e.status + " (retrying)");
+                    sleepBeforeRetry(1);
+                } else if (transientServer) {
+                    transientFailures++;
+                    if (transientFailures >= UPLOAD_SERVER_ATTEMPTS) {
+                        throw e;
+                    }
+                    Log.w(TAG, "POST " + uploadPath + " chunk offset=" + offset + " server error: HTTP " + e.status
+                            + " (retrying, attempt " + (transientFailures + 1) + "/" + UPLOAD_SERVER_ATTEMPTS + ")");
+                    sleepBeforeRetry(transientFailures);
+                } else {
                     throw e;
                 }
             }
         }
-        throw last;
+        return new UploadResult(chunk, jsonMode);
+    }
+
+    private static void notifyDowngrade(UploadListener listener, int offset, int total, int chunk,
+                                        boolean jsonMode, String note) {
+        if (listener != null) {
+            listener.onUploadProgress(offset, total, chunk, jsonMode, note);
+        }
+    }
+
+    private static String chunkLabel(int bytes) {
+        if (bytes >= 1024 && bytes % 1024 == 0) {
+            return (bytes / 1024) + " КБ";
+        }
+        return bytes + " Б";
+    }
+
+    private static void sleepBeforeRetry(int attempt) throws ApiException {
+        try {
+            Thread.sleep(RETRY_DELAY_MS * Math.max(1, attempt));
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new ApiException(0, "Загрузка фото прервана");
+        }
     }
 
     private static JSONObject uploadChunkOnce(String baseUrl, String token, String path, byte[] data, int offset,
-                                              int length, CancelToken cancel) throws ApiException {
+                                              int length, CancelToken cancel, boolean jsonMode) throws ApiException {
         HttpURLConnection conn = null;
         try {
             if (cancel != null && cancel.isCancelled()) {
@@ -606,11 +726,25 @@ final class ApiClient {
             }
             conn = openConnection("POST", baseUrl, token, path, "application/json");
             conn.setConnectTimeout(DOWNLOAD_CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(25000);
+            conn.setReadTimeout(UPLOAD_CHUNK_READ_TIMEOUT_MS);
             conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/octet-stream");
+            byte[] payload = null;
+            if (jsonMode) {
+                // Запасной транспорт: тот же маленький JSON-POST, что и у текста.
+                JSONObject wrap = new JSONObject();
+                try {
+                    wrap.put("offset", offset);
+                    wrap.put("data", Base64.encodeToString(data, offset, length, Base64.NO_WRAP));
+                } catch (Throwable ignored) {
+                }
+                payload = wrap.toString().getBytes(UTF8);
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            } else {
+                conn.setRequestProperty("Content-Type", "application/octet-stream");
+            }
+            int total = payload != null ? payload.length : length;
             try {
-                conn.setFixedLengthStreamingMode(length);
+                conn.setFixedLengthStreamingMode(total);
             } catch (Throwable ignored) {
             }
             if (cancel != null) {
@@ -619,13 +753,17 @@ final class ApiClient {
             OutputStream os = conn.getOutputStream();
             try {
                 int off = 0;
-                while (off < length) {
+                while (off < total) {
                     if (cancel != null && cancel.isCancelled()) {
                         throw new ApiException(0, cancel.reason());
                     }
-                    int chunk = Math.min(16 * 1024, length - off);
-                    os.write(data, offset + off, chunk);
-                    off += chunk;
+                    int piece = Math.min(16 * 1024, total - off);
+                    if (payload != null) {
+                        os.write(payload, off, piece);
+                    } else {
+                        os.write(data, offset + off, piece);
+                    }
+                    off += piece;
                 }
                 os.flush();
             } finally {
